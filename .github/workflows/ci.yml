@@ -88,3 +88,26 @@ jobs:
       - name: Pebble's log
         if: failure()
         run: cat pebble.log challtestsrv.log
+
+  # -- The one check the protection of main asks for ------------------------
+
+  required:
+    # The ruleset of `main` requires a check of this name, and only this one:
+    # it is green when every job above is (a job that did not have to run
+    # counts), so that adding a job here never means editing the ruleset.
+    name: Required checks passed
+    if: always()
+    needs: [ci, integration, acme]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          failed=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key] | join(", ")')
+          if [ -n "$failed" ]; then
+            echo "::error::Not passed: $failed"
+            exit 1
+          fi
