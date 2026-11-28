@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod attributes;
 pub mod error;
 pub mod profile;

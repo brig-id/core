@@ -11,6 +11,8 @@
 //! first (`migrations-postgres/` is `migrations/` with three type names
 //! changed). The whole test suite runs on both.
 
+#![forbid(unsafe_code)]
+
 pub mod admin;
 pub mod backup;
 pub mod error;
