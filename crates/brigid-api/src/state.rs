@@ -365,6 +365,14 @@ impl AppState {
         self
     }
 
+    /// What reads and remembers client documents, when the defaults of
+    /// [`Self::with_fetcher`] do not fit.
+    #[must_use]
+    pub fn with_described(mut self, described: crate::described::Described) -> Self {
+        self.described = Arc::new(described);
+        self
+    }
+
     /// The client `client_id`: registered on the machine, or describing
     /// itself at that URL and accepted by the operator's policy. `None` when
     /// it is neither, or its document cannot be read and was never read.
@@ -406,10 +414,9 @@ impl AppState {
                 if let Some(known) = self.store.fetch_client(client_id).await.map_err(internal)? {
                     client.created_at = known.created_at;
                 }
-                self.store
-                    .save_described_client(&client)
-                    .await
-                    .map_err(internal)?;
+                // Nothing is written here: this is reached by requests
+                // anyone can send (`/authorize`, `/token`). The store gets
+                // the client when a person answers (`remember_client`).
                 Ok(Some(client))
             }
             Err(reason) => {
@@ -431,6 +438,26 @@ impl AppState {
                     }))
             }
         }
+    }
+
+    /// The client `client_id`, as [`Self::client`] gives it, kept in the
+    /// store when it describes itself: called when a signed-in person
+    /// answers its request, so that the store holds the clients people
+    /// signed in to and no other.
+    pub async fn remember_client(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<Client>, crate::error::ApiError> {
+        let Some(client) = self.client(client_id).await? else {
+            return Ok(None);
+        };
+        if client.described() {
+            self.store
+                .save_described_client(&client)
+                .await
+                .map_err(|e| crate::error::ApiError::Internal(Box::new(e)))?;
+        }
+        Ok(Some(client))
     }
 
     /// Session timeouts: `idle` without use, `lifetime` in any case.

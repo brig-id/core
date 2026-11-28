@@ -8,8 +8,11 @@
 //! connected to (the resolver hands the connector public addresses only), no
 //! redirect, no proxy, at most [`MAX_DOCUMENT_BYTES`] and ten seconds. A valid
 //! document is cached for what its `Cache-Control` says, bounded to five
-//! minutes to a day; an error is never cached. The same rules hold for a
-//! client's `jwks_uri`.
+//! minutes to a day. A read that failed, or gave a document that is not
+//! valid, is not tried again for a minute, and at most
+//! [`MAX_CONCURRENT_READS`] reads run at once: both requests that make this
+//! server read (`/authorize`, `/token`) are open to anyone. The same rules
+//! hold for a client's `jwks_uri`.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -35,6 +38,10 @@ const MIN_FRESH: Duration = Duration::from_secs(300);
 const MAX_FRESH: Duration = Duration::from_secs(24 * 3600);
 /// Most documents (and key sets) held in memory at once.
 const CACHE_CAPACITY: usize = 1_000;
+/// How long a URL whose read failed is left alone.
+const FAILED_FOR: Duration = Duration::from_secs(60);
+/// Most reads in progress at once, all clients together.
+pub const MAX_CONCURRENT_READS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // The client_id
@@ -538,11 +545,16 @@ struct Cached<T> {
 }
 
 /// Valid documents and key sets read lately. A cache: each node of a server
-/// has its own, and the last valid document of a client is in the store.
+/// has its own. The store holds the last valid document of the clients
+/// people signed in to, and nothing of the others.
 pub struct Described {
     pub fetcher: Arc<dyn Fetch>,
     documents: Mutex<HashMap<String, Cached<Client>>>,
     key_sets: Mutex<HashMap<String, Cached<JwkSet>>>,
+    /// URLs whose last read failed, and when.
+    failed: Mutex<HashMap<String, Instant>>,
+    failed_for: Duration,
+    reads: tokio::sync::Semaphore,
 }
 
 impl Described {
@@ -551,25 +563,45 @@ impl Described {
             fetcher,
             documents: Mutex::new(HashMap::new()),
             key_sets: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
+            failed_for: FAILED_FOR,
+            reads: tokio::sync::Semaphore::new(MAX_CONCURRENT_READS),
         }
     }
 
+    /// How long a URL whose read failed is left alone ([`FAILED_FOR`] unless
+    /// set here).
+    #[must_use]
+    pub fn failing_for(mut self, duration: Duration) -> Self {
+        self.failed_for = duration;
+        self
+    }
+
     /// The client at `client_id`: from the cache while fresh, read again
-    /// otherwise. `Err` when it cannot be read or is not valid: nothing of
-    /// that is cached.
+    /// otherwise. While a new read fails, the last valid document read by
+    /// this process stands. `Err` when there is none: nothing of a failed
+    /// read is kept but its time.
     pub async fn client(&self, client_id: &Url, now: i64) -> Result<Client, String> {
-        if let Some(client) = fresh(&self.documents, client_id.as_str(), Duration::ZERO) {
+        let key = client_id.as_str();
+        if let Some(client) = fresh(&self.documents, key, Duration::ZERO) {
             return Ok(client);
         }
-        let fetched = self.fetcher.fetch(client_id).await?;
-        let client = parse_document(client_id, &fetched.body, now).map_err(|e| e.0)?;
-        keep(
-            &self.documents,
-            client_id.as_str(),
-            client.clone(),
-            fetched.max_age,
-        );
-        Ok(client)
+        let read = match self.read(client_id).await {
+            Ok(fetched) => parse_document(client_id, &fetched.body, now)
+                .map(|client| (client, fetched.max_age))
+                .map_err(|e| {
+                    self.failed_now(key);
+                    e.0
+                }),
+            Err(reason) => Err(reason),
+        };
+        match read {
+            Ok((client, max_age)) => {
+                keep(&self.documents, key, client.clone(), max_age);
+                Ok(client)
+            }
+            Err(reason) => last(&self.documents, key).ok_or(reason),
+        }
     }
 
     /// The keys of a client that publishes them at `jwks_uri`. `reload`
@@ -586,12 +618,59 @@ impl Described {
             return Ok(set);
         }
         let url = fetchable_url(jwks_uri).ok_or("jwks_uri is not an https URL on a domain name")?;
-        let fetched = self.fetcher.fetch(&url).await?;
-        let set: JwkSet = serde_json::from_slice(&fetched.body)
-            .map_err(|e| format!("{jwks_uri} is not a key set: {e}"))?;
+        let fetched = self.read(&url).await?;
+        let set: JwkSet = serde_json::from_slice(&fetched.body).map_err(|e| {
+            self.failed_now(jwks_uri);
+            format!("{jwks_uri} is not a key set: {e}")
+        })?;
         keep(&self.key_sets, jwks_uri, set.clone(), fetched.max_age);
         Ok(set)
     }
+
+    /// One read, unless the last one of `url` just failed or too many are in
+    /// progress.
+    async fn read(&self, url: &Url) -> Result<Fetched, String> {
+        let key = url.as_str();
+        let failed_lately = self
+            .failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|at| at.elapsed() < self.failed_for);
+        if failed_lately {
+            return Err(format!("{url} could not be read a moment ago"));
+        }
+        let Ok(_permit) = self.reads.try_acquire() else {
+            return Err(format!("{url} not read: too many reads in progress"));
+        };
+        let fetched = self.fetcher.fetch(url).await;
+        if fetched.is_err() {
+            self.failed_now(key);
+        }
+        fetched
+    }
+
+    fn failed_now(&self, key: &str) {
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if failed.len() >= CACHE_CAPACITY && !failed.contains_key(key) {
+            failed.retain(|_, at| at.elapsed() < self.failed_for);
+            if failed.len() >= CACHE_CAPACITY
+                && let Some(oldest) = failed
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(k, _)| k.clone())
+            {
+                failed.remove(&oldest);
+            }
+        }
+        failed.insert(key.to_owned(), Instant::now());
+    }
+}
+
+/// The cached value of `key`, fresh or not.
+fn last<T: Clone>(cache: &Mutex<HashMap<String, Cached<T>>>, key: &str) -> Option<T> {
+    let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(key).map(|entry| entry.value.clone())
 }
 
 /// The cached value of `key` while fresh. With `min_age`, only a value at

@@ -5696,6 +5696,74 @@ async fn a_site_that_describes_itself_signs_people_in_with_no_registration() {
 }
 
 #[tokio::test]
+async fn nothing_is_kept_of_a_site_nobody_signed_in_to() {
+    let documents = Documents::new();
+    documents.publish(DESCRIBED, shop_document(serde_json::json!({})));
+    let state = state_reading(&documents).await;
+    let app = build_router(Arc::clone(&state));
+
+    // Anyone can send the two requests that make the server read a
+    // document: neither writes anything.
+    let id = begin_authorization(&app, &encoded(DESCRIBED), "", "10.74.1.1").await;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", "not-a-code"),
+        ("redirect_uri", REDIRECT),
+        ("code_verifier", PKCE_VERIFIER),
+        ("client_id", DESCRIBED),
+    ];
+    let (status, _, _) = token_request(&app, &form, None, "10.74.1.2").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(state.store.fetch_client(DESCRIBED).await.unwrap().is_none());
+    assert!(state.store.list_clients().await.unwrap().is_empty());
+
+    // The page of the request shows the site all the same, signed in or not.
+    let (status, view) = identity_request(
+        &app,
+        "GET",
+        &format!("/auth/authorize/{id}"),
+        None,
+        "10.74.1.3",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["client"]["host"], "shop.example");
+    assert!(state.store.fetch_client(DESCRIBED).await.unwrap().is_none());
+
+    // A person answers: the store has it from then on.
+    let (cookie, _, identities) = signed_in_account(&app, "kept@localhost", "10.74.2").await;
+    approve(&app, &id, &cookie, identities[0], "10.74.3.1").await;
+    let kept = state.store.fetch_client(DESCRIBED).await.unwrap().unwrap();
+    assert!(kept.described());
+    assert_eq!(documents.reads(), 1);
+}
+
+#[tokio::test]
+async fn a_document_that_cannot_be_read_is_left_alone_for_a_while() {
+    let documents = Documents::new();
+    let state = state_reading(&documents).await;
+    let app = build_router(Arc::clone(&state));
+    let query = authorize_query(&encoded(DESCRIBED), "");
+
+    for n in 1..=5 {
+        assert_eq!(
+            authorize(&app, &query, &format!("10.75.1.{n}")).await,
+            "/continue/?error=unknown_client"
+        );
+    }
+    assert_eq!(documents.reads(), 1, "one read, however many requests");
+
+    // Published a moment later: still not read again.
+    documents.publish(DESCRIBED, shop_document(serde_json::json!({})));
+    assert_eq!(
+        authorize(&app, &query, "10.75.2.1").await,
+        "/continue/?error=unknown_client"
+    );
+    assert_eq!(documents.reads(), 1);
+}
+
+#[tokio::test]
 async fn the_operator_decides_which_sites_that_describe_themselves_are_accepted() {
     use brigid_store::{ClientList, ClientPolicy};
     let documents = Documents::new();
@@ -5770,7 +5838,15 @@ async fn the_operator_decides_which_sites_that_describe_themselves_are_accepted(
 #[tokio::test]
 async fn a_document_that_is_missing_or_wrong_signs_nobody_in() {
     let documents = Documents::new();
-    let state = state_reading(&documents).await;
+    // A failed read is left alone for a minute: here not at all, so that
+    // each step reads the document again.
+    let state = fresh_app_state().await.with_described(
+        brigid_api::described::Described::new(
+            Arc::clone(&documents) as Arc<dyn brigid_api::described::Fetch>
+        )
+        .failing_for(std::time::Duration::ZERO),
+    );
+    let state = Arc::new(state);
     let app = build_router(Arc::clone(&state));
     let query = authorize_query(&encoded(DESCRIBED), "");
     // Nothing published.
@@ -5794,7 +5870,7 @@ async fn a_document_that_is_missing_or_wrong_signs_nobody_in() {
         authorize(&app, &other, "10.72.1.3").await,
         "/continue/?error=invalid_redirect_uri"
     );
-    // An error is never cached: once valid, it works.
+    // Nothing of a failed read is kept but its time: once valid, it works.
     assert!(
         authorize(&app, &query, "10.72.1.4")
             .await
@@ -5967,7 +6043,12 @@ async fn administrators_decide_which_sites_that_describe_themselves_are_accepted
             .starts_with("/continue/?request=")
     );
 
-    // The application list says where it comes from.
+    // The application list has it once someone signed in to it (what
+    // `approve` does, see `nothing_is_kept_of_a_site_nobody_signed_in_to`),
+    // and says where it comes from.
+    let (_, apps) = act("GET", "/admin/applications", None).await;
+    assert_eq!(apps, serde_json::json!([]));
+    state.remember_client(DESCRIBED).await.unwrap().unwrap();
     let (_, apps) = act("GET", "/admin/applications", None).await;
     let shop = &apps.as_array().unwrap()[0];
     assert_eq!(shop["described"], true);

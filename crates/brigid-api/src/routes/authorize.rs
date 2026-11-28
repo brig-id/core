@@ -267,11 +267,11 @@ pub async fn request(
         .pending_authorization(&id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    // Not from the store: a client that describes itself is not in it
+    // before someone signs in to it.
     let client = state
-        .store
-        .fetch_client(&pending.client_id)
-        .await
-        .map_err(|e| internal!(e))?
+        .client(&pending.client_id)
+        .await?
         .ok_or(ApiError::NotFound)?;
     let session = AccountSession::from_headers(&state, &headers).await?;
 
@@ -414,6 +414,11 @@ pub async fn approve(
         // Optional, and the identity has none: nothing was refused.
     }
 
+    // A person answers: from now on the store knows the client.
+    state
+        .remember_client(&pending.client_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     // Answered once: a second call finds nothing.
     let pending = state
         .take_authorization(&id)
@@ -538,7 +543,14 @@ pub async fn silent(
             "the person must decide what to share",
         ));
     }
-    // The sign-in is recorded; no decision changes.
+    // The sign-in is recorded, with the client as it describes itself
+    // today; no decision changes.
+    if state.remember_client(&pending.client_id).await?.is_none() {
+        return Ok(refuse(
+            "unauthorized_client",
+            "this application is not accepted any more",
+        ));
+    }
     state
         .store
         .record_grant(
