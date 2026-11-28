@@ -1,5 +1,7 @@
 //! brigid-api: Axum HTTP server wiring all brig·id business logic crates.
 
+#![forbid(unsafe_code)]
+
 pub mod address;
 pub mod described;
 pub mod error;

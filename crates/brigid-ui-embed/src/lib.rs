@@ -20,6 +20,8 @@
 //! - A debug build without it embeds nothing: the server then serves the
 //!   directory named by `server.ui_dist_dir`, or no interface at all.
 
+#![forbid(unsafe_code)]
+
 use std::{
     env, fs,
     io::Write as _,
