@@ -1,0 +1,18 @@
+name: DCO
+
+# Every commit of a pull request from outside the organisation carries a
+# `Signed-off-by:` line (CONTRIBUTING.md of brig-id/.github). Skipped for
+# members and bots.
+on:
+  pull_request:
+    branches: [main, "dev/*"]
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    uses: brig-id/.github/.github/workflows/dco.yml@main
+    permissions:
+      contents: read
+      pull-requests: read
