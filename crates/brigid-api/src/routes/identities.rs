@@ -27,6 +27,8 @@ pub struct IdentityView {
     pub id: Uuid,
     pub name: String,
     pub logo: String,
+    /// One of the six colours of the interface.
+    pub color: String,
     pub description: Option<String>,
     /// Claim name to value; an attribute without a value is absent.
     pub attributes: Attributes,
@@ -42,6 +44,7 @@ impl From<Identity> for IdentityView {
             id: i.id,
             name: i.name,
             logo: i.logo,
+            color: i.color,
             description: i.description,
             attributes: i.attributes,
             created_at: i.created_at.format(&Rfc3339).unwrap_or_default(),
@@ -58,6 +61,10 @@ pub struct CreateIdentityRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub logo: Option<String>,
+    /// One of the six colours; the next one after the account's identities
+    /// when absent.
+    #[serde(default)]
+    pub color: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     /// Claim name to value.
@@ -71,6 +78,7 @@ pub(crate) fn new_identity(
     account_id: Uuid,
     name: String,
     logo: String,
+    color: String,
     description: Option<String>,
     attributes: Attributes,
 ) -> Identity {
@@ -80,6 +88,7 @@ pub(crate) fn new_identity(
         account_id,
         name,
         logo,
+        color,
         description,
         attributes,
         created_at: now,
@@ -94,6 +103,7 @@ pub(crate) fn new_identity(
 pub struct UpdateIdentityRequest {
     pub name: Option<String>,
     pub logo: Option<String>,
+    pub color: Option<String>,
     pub description: Option<String>,
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
@@ -159,7 +169,19 @@ pub async fn create_identity(
     let description = body.description;
     let mut attributes = Attributes::new();
     apply_attributes(&mut attributes, body.attributes)?;
-    let identity = new_identity(account_id, name, logo, description, attributes);
+    let color = match body.color {
+        Some(color) => color,
+        None => {
+            let count = state
+                .store
+                .fetch_identities(account_id)
+                .await
+                .map_err(map_store)?
+                .len();
+            brigid_identity::default_color(count).to_owned()
+        }
+    };
+    let identity = new_identity(account_id, name, logo, color, description, attributes);
     let id = identity.id;
     // Within `identities_per_account`: an account above a limit lowered
     // since keeps what it has, and adds nothing.
@@ -198,6 +220,9 @@ pub async fn update_identity(
     }
     if let Some(logo) = body.logo {
         identity.logo = logo;
+    }
+    if let Some(color) = body.color {
+        identity.color = color;
     }
     if let Some(description) = body.description {
         identity.description = Some(description);

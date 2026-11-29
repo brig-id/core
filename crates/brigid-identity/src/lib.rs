@@ -10,8 +10,10 @@ pub mod vsid;
 
 pub use attributes::{Attribute, Attributes, Need, Scope, validate_attributes};
 pub use error::{Error, Result};
-pub use profile::{validate_description, validate_logo, validate_name};
+pub use profile::{
+    COLORS, default_color, validate_color, validate_description, validate_logo, validate_name,
+};
 pub use recovery::{CodeError, RecoveryCode};
 pub use root_id::RootId;
 pub use username::generate_username;
-pub use vsid::{Vsid, identity_vsid};
+pub use vsid::{Vsid, identity_vsid, projection_psid};

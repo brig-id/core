@@ -33,7 +33,7 @@ use crate::{
     error::{ApiError, internal},
     routes::identities::{IdentityView, attribute_named},
     session::{AccountSession, Onboarded},
-    state::{AppState, IssuedCode, PendingAuthorization, Prompt},
+    state::{AppState, CodeIdentity, CodeProjection, IssuedCode, PendingAuthorization, Prompt},
 };
 
 /// The page of this server's interface that answers an authorization
@@ -211,6 +211,13 @@ pub struct RequestView {
     /// `false` when they refused. An attribute that is absent is undecided:
     /// never asked, or accepted with a value that changed since.
     pub decisions: BTreeMap<Uuid, BTreeMap<Attribute, bool>>,
+    /// Whether the relying party is a multi-identity service this server
+    /// allows (spec `model.md` §4): the person may tick several identities,
+    /// and it will know they are one person.
+    pub multi_identity: bool,
+    /// For a multi-identity service: the identities the person showed it
+    /// together the last time, in the order of the account's identities.
+    pub projection: Vec<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -274,8 +281,11 @@ pub async fn request(
         .await?
         .ok_or(ApiError::NotFound)?;
     let session = AccountSession::from_headers(&state, &headers).await?;
+    let multi_identity = projection_allowed(&state, &client).await?;
 
     let mut view = RequestView {
+        multi_identity,
+        projection: Vec::new(),
         client: ClientView::of(&state, client).await?,
         signed_in: session.is_some(),
         must_sign_in: must_sign_in(&pending, session.as_ref()),
@@ -338,15 +348,51 @@ pub async fn request(
             .chosen_identity(session.account.id, &pending.client_id)
             .await
             .map_err(|e| internal!(e))?;
+        if multi_identity {
+            view.projection = state
+                .store
+                .fetch_projection(session.account.id, &pending.client_id)
+                .await
+                .map_err(|e| internal!(e))?
+                .map(|p| p.identities.iter().map(|i| i.identity_id).collect())
+                .unwrap_or_default();
+        }
     }
     Ok(Json(view))
 }
 
+/// Whether `client` receives a projection here: it says it is a
+/// multi-identity service, and the operator's setting allows it.
+async fn projection_allowed(state: &AppState, client: &Client) -> Result<bool, ApiError> {
+    if !client.multi_identity {
+        return Ok(false);
+    }
+    state
+        .store
+        .allows_projection(&client.client_id)
+        .await
+        .map_err(|e| internal!(e))
+}
+
+/// The person's answer: one identity (`identity_id` and `attributes`), or,
+/// for a multi-identity service, the identities ticked (`identities`).
 #[derive(Debug, Deserialize)]
 pub struct ApproveRequest {
-    pub identity_id: Uuid,
+    #[serde(default)]
+    pub identity_id: Option<Uuid>,
     /// The attributes, of the ones asked for, that the person accepts to
     /// share, by claim name. The others asked for are refused.
+    #[serde(default)]
+    pub attributes: Vec<String>,
+    /// For a multi-identity service: each identity shown together, with
+    /// what the person accepts for it.
+    #[serde(default)]
+    pub identities: Vec<ApproveEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApproveEntry {
+    pub identity_id: Uuid,
     #[serde(default)]
     pub attributes: Vec<String>,
 }
@@ -378,26 +424,133 @@ pub async fn approve(
         return Err(ApiError::Unauthorized);
     }
     let account_id = session.account.id;
-    let identity = state
-        .store
-        .fetch_identity(account_id, body.identity_id)
-        .await
-        .map_err(|e| internal!(e))?
+    let entries = match (body.identity_id, body.identities.is_empty()) {
+        (Some(identity_id), true) => vec![ApproveEntry {
+            identity_id,
+            attributes: body.attributes,
+        }],
+        (None, false) => body.identities,
+        (None, true) => return Err(ApiError::BadRequest("identity_id is required".into())),
+        (Some(_), false) => {
+            return Err(ApiError::BadRequest(
+                "identity_id and identities cannot both be given".into(),
+            ));
+        }
+    };
+    let client = state
+        .client(&pending.client_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let multi_identity = projection_allowed(&state, &client).await?;
+    if !multi_identity && entries.len() > 1 {
+        return Err(ApiError::BadRequest(
+            "this application is shown one identity".into(),
+        ));
+    }
+
+    // What the person decides now, identity by identity.
+    let mut chosen: Vec<(Identity, BTreeMap<Attribute, Option<String>>)> = Vec::new();
+    for entry in &entries {
+        if chosen.iter().any(|(i, _)| i.id == entry.identity_id) {
+            return Err(ApiError::BadRequest("an identity is given twice".into()));
+        }
+        let identity = state
+            .store
+            .fetch_identity(account_id, entry.identity_id)
+            .await
+            .map_err(|e| internal!(e))?
+            .ok_or(ApiError::NotFound)?;
+        let decided = decide(&pending.asked, &identity, &entry.attributes)?;
+        chosen.push((identity, decided));
+    }
+
+    // A person answers: from now on the store knows the client.
+    state
+        .remember_client(&pending.client_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    // Answered once: a second call finds nothing.
+    let pending = state
+        .take_authorization(&id)
+        .await?
         .ok_or(ApiError::NotFound)?;
 
-    // What the person decides now, about each attribute asked for.
-    let accepted = body
-        .attributes
+    if !multi_identity {
+        let (identity, decided) = &chosen[0];
+        match state
+            .store
+            .set_chosen_identity(account_id, &pending.client_id, identity.id)
+            .await
+        {
+            Ok(()) => {}
+            Err(brigid_store::Error::NotFound) => return Err(ApiError::NotFound),
+            Err(e) => return Err(internal!(e)),
+        }
+        let recorded = state
+            .store
+            .record_grant(account_id, identity.id, &pending.client_id, decided)
+            .await
+            .map_err(|e| internal!(e))?;
+        // What is sent is read back from what was recorded, not from the body.
+        let standing = standing(&pending.asked, identity, Some(&recorded));
+        return Ok(Json(Answer {
+            redirect_to: grant(
+                &state,
+                &pending,
+                &session,
+                identity.id,
+                standing.share,
+                None,
+            )
+            .await?,
+        }));
+    }
+
+    let ids: Vec<Uuid> = chosen.iter().map(|(i, _)| i.id).collect();
+    let projection = match state
+        .store
+        .set_projection_identities(account_id, &pending.client_id, &ids)
+        .await
+    {
+        Ok(projection) => projection,
+        Err(brigid_store::Error::NotFound) => return Err(ApiError::NotFound),
+        Err(e) => return Err(internal!(e)),
+    };
+    let mut identities = Vec::with_capacity(chosen.len());
+    for (identity, decided) in &chosen {
+        let recorded = state
+            .store
+            .record_grant(account_id, identity.id, &pending.client_id, decided)
+            .await
+            .map_err(|e| internal!(e))?;
+        let standing = standing(&pending.asked, identity, Some(&recorded));
+        identities.push(code_identity(&projection, identity, standing.share));
+    }
+    Ok(Json(Answer {
+        redirect_to: grant_projection(&state, &pending, &session, projection.id, identities)
+            .await?,
+    }))
+}
+
+/// What the person decides now about each attribute asked for, for
+/// `identity`: `accepted` names the ones shared; the others asked for are
+/// refused. A required one refused is a conflict (409).
+fn decide(
+    asked: &BTreeMap<Attribute, Need>,
+    identity: &Identity,
+    accepted: &[String],
+) -> Result<BTreeMap<Attribute, Option<String>>, ApiError> {
+    let accepted = accepted
         .iter()
         .map(|name| attribute_named(name))
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some(extra) = accepted.iter().find(|a| !pending.asked.contains_key(a)) {
+    if let Some(extra) = accepted.iter().find(|a| !asked.contains_key(a)) {
         return Err(ApiError::BadRequest(format!(
             "{extra} was not asked for by this request"
         )));
     }
     let mut decided = BTreeMap::new();
-    for (attribute, need) in &pending.asked {
+    for (attribute, need) in asked {
         let value = identity.attributes.get(attribute);
         if accepted.contains(attribute) {
             let value = value.ok_or_else(|| {
@@ -413,36 +566,30 @@ pub async fn approve(
         }
         // Optional, and the identity has none: nothing was refused.
     }
+    Ok(decided)
+}
 
-    // A person answers: from now on the store knows the client.
-    state
-        .remember_client(&pending.client_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    // Answered once: a second call finds nothing.
-    let pending = state
-        .take_authorization(&id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    match state
-        .store
-        .set_chosen_identity(account_id, &pending.client_id, identity.id)
-        .await
-    {
-        Ok(()) => {}
-        Err(brigid_store::Error::NotFound) => return Err(ApiError::NotFound),
-        Err(e) => return Err(internal!(e)),
+/// `identity` as the code of a projection carries it: its appearance for
+/// that service, and the attributes it gives.
+fn code_identity(
+    projection: &brigid_store::Projection,
+    identity: &Identity,
+    attributes: Attributes,
+) -> CodeIdentity {
+    let appearance = projection
+        .identities
+        .iter()
+        .find(|p| p.identity_id == identity.id)
+        .map(|p| p.appearance.clone())
+        .unwrap_or_default();
+    let (name, logo, color) = appearance.of(identity);
+    CodeIdentity {
+        identity_id: identity.id,
+        name: name.to_owned(),
+        logo: logo.to_owned(),
+        color: color.to_owned(),
+        attributes,
     }
-    let recorded = state
-        .store
-        .record_grant(account_id, identity.id, &pending.client_id, &decided)
-        .await
-        .map_err(|e| internal!(e))?;
-    // What is sent is read back from what was recorded, not from the body.
-    let standing = standing(&pending.asked, &identity, Some(&recorded));
-    Ok(Json(Answer {
-        redirect_to: grant(&state, &pending, &session, identity.id, standing.share).await?,
-    }))
 }
 
 /// `POST /auth/authorize/{request}/deny`: go back to the relying party
@@ -511,6 +658,73 @@ pub async fn silent(
             "the person must finish setting up their account",
         ));
     }
+    let client = state.client(&pending.client_id).await?;
+    let Some(client) = client else {
+        return Ok(refuse(
+            "unauthorized_client",
+            "this application is not accepted any more",
+        ));
+    };
+    if projection_allowed(&state, &client).await? {
+        let projection = state
+            .store
+            .fetch_projection(session.account.id, &pending.client_id)
+            .await
+            .map_err(|e| internal!(e))?;
+        let Some(projection) = projection.filter(|p| !p.identities.is_empty()) else {
+            return Ok(refuse(
+                "interaction_required",
+                "the person must choose the identities to show",
+            ));
+        };
+        let grants = state
+            .store
+            .grants_for_client(session.account.id, &pending.client_id)
+            .await
+            .map_err(|e| internal!(e))?;
+        let mut identities = Vec::new();
+        for projected in &projection.identities {
+            let Some(identity) = state
+                .store
+                .fetch_identity(session.account.id, projected.identity_id)
+                .await
+                .map_err(|e| internal!(e))?
+            else {
+                continue;
+            };
+            let recorded = grants.iter().find(|g| g.identity_id == identity.id);
+            let standing = standing(&pending.asked, &identity, recorded);
+            if !standing.undecided.is_empty() {
+                return Ok(refuse(
+                    "consent_required",
+                    "the person must decide what to share",
+                ));
+            }
+            identities.push(code_identity(&projection, &identity, standing.share));
+        }
+        if identities.is_empty() || state.remember_client(&pending.client_id).await?.is_none() {
+            return Ok(refuse(
+                "interaction_required",
+                "the person must choose the identities to show",
+            ));
+        }
+        for identity in &identities {
+            state
+                .store
+                .record_grant(
+                    session.account.id,
+                    identity.identity_id,
+                    &pending.client_id,
+                    &BTreeMap::new(),
+                )
+                .await
+                .map_err(|e| internal!(e))?;
+        }
+        return Ok(Json(Answer {
+            redirect_to: grant_projection(&state, &pending, &session, projection.id, identities)
+                .await?,
+        }));
+    }
     let chosen = state
         .store
         .chosen_identity(session.account.id, &pending.client_id)
@@ -562,7 +776,15 @@ pub async fn silent(
         .await
         .map_err(|e| internal!(e))?;
     Ok(Json(Answer {
-        redirect_to: grant(&state, &pending, &session, identity.id, standing.share).await?,
+        redirect_to: grant(
+            &state,
+            &pending,
+            &session,
+            identity.id,
+            standing.share,
+            None,
+        )
+        .await?,
     }))
 }
 
@@ -616,6 +838,7 @@ async fn grant(
     session: &AccountSession,
     identity_id: Uuid,
     attributes: Attributes,
+    projection: Option<CodeProjection>,
 ) -> Result<String, ApiError> {
     let code = state
         .issue_code(&IssuedCode {
@@ -627,6 +850,7 @@ async fn grant(
             identity_id,
             attributes,
             auth_time: session.auth_time,
+            projection,
         })
         .await?
         .ok_or(ApiError::TooManyRequests)?;
@@ -636,6 +860,31 @@ async fn grant(
     }
     pairs.push(("iss", state.issuer()));
     Ok(with_query(&pending.redirect_uri, &pairs))
+}
+
+/// Issue a code for the projection `projection_id`, which will give a token
+/// listing `identities` (at least one).
+async fn grant_projection(
+    state: &AppState,
+    pending: &PendingAuthorization,
+    session: &AccountSession,
+    projection_id: Uuid,
+    identities: Vec<CodeIdentity>,
+) -> Result<String, ApiError> {
+    let first = identities.first().ok_or(ApiError::NotFound)?;
+    let (identity_id, attributes) = (first.identity_id, first.attributes.clone());
+    grant(
+        state,
+        pending,
+        session,
+        identity_id,
+        attributes,
+        Some(CodeProjection {
+            id: projection_id,
+            identities,
+        }),
+    )
+    .await
 }
 
 /// Whether a passkey ceremony is needed before this request can be answered.
@@ -754,6 +1003,7 @@ mod tests {
             account_id: Uuid::from_bytes([2; 16]),
             name: "Work".into(),
             logo: "icon:ph:briefcase".into(),
+            color: "amber".into(),
             description: None,
             attributes: attributes
                 .iter()

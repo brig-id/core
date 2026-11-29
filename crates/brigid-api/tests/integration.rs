@@ -4723,6 +4723,22 @@ fn administration(
             "/admin/limits".into(),
             Some(serde_json::json!({ "identities_per_account": 30 })),
         ),
+        (
+            "PUT",
+            format!("/admin/applications/{application}/multi-identity"),
+            Some(serde_json::json!({ "multi_identity": true })),
+        ),
+        ("GET", "/admin/multi-identity".into(), None),
+        (
+            "PUT",
+            "/admin/multi-identity".into(),
+            Some(serde_json::json!({ "policy": "approved" })),
+        ),
+        (
+            "PUT",
+            "/admin/multi-identity/decision".into(),
+            Some(serde_json::json!({ "client_id": application, "decision": "approved" })),
+        ),
     ]
 }
 
@@ -4878,8 +4894,12 @@ async fn no_administration_response_holds_anything_of_an_identity() {
     }
     // The account is there, by its generated handle.
     assert!(said.contains("\"own\":false"), "{said}");
-    // The name of a limit says the word, and nothing of anyone's.
-    let said = said.to_lowercase().replace("identities_per_account", "");
+    // The name of a limit, and of the multi-identity setting, say the word,
+    // and nothing of anyone's.
+    let said = said
+        .to_lowercase()
+        .replace("identities_per_account", "")
+        .replace("multi_identity", "");
     for theirs in [
         "zanzibar",
         "nightshift",
@@ -6648,4 +6668,473 @@ async fn the_keys_of_a_running_server_can_be_replaced() {
         .map(|key| key["kid"].as_str().unwrap())
         .collect();
     assert_eq!(kids, [next_kid.as_str(), before.as_str()]);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-identity services and projections (spec model.md §4–§5)
+// ---------------------------------------------------------------------------
+
+/// A registered application that says it is a multi-identity service.
+async fn multi_identity_client(state: &AppState, name: &str) -> String {
+    use brigid_identity::{Attribute, Need};
+    let client = client_asking(state, name, &[(Attribute::Email, Need::Optional)]).await;
+    assert!(
+        state
+            .store
+            .set_client_multi_identity(&client, true, Some("https://shop.example/settings"))
+            .await
+            .unwrap()
+    );
+    client
+}
+
+/// The person's answer for a multi-identity service: `identities`, each
+/// with the attributes accepted for it.
+async fn answer_several(
+    app: &axum::Router,
+    id: &str,
+    cookie: &str,
+    identities: &[(Uuid, &[&str])],
+    xff: &str,
+) -> (StatusCode, serde_json::Value) {
+    let entries: Vec<_> = identities
+        .iter()
+        .map(|(id, attributes)| serde_json::json!({ "identity_id": id, "attributes": attributes }))
+        .collect();
+    identity_request(
+        app,
+        "POST",
+        &format!("/auth/authorize/{id}/approve"),
+        Some(cookie),
+        xff,
+        Some(serde_json::json!({ "identities": entries })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn identities_get_a_colour_of_their_own() {
+    let state = make_state().await;
+    let app = build_router(Arc::clone(&state));
+    let xff = Addresses::new("10.123");
+    let (cookie, _, ids) = signed_in_account(&app, "colours@localhost", "10.123.200").await;
+    let (_, list) = identity_request(
+        &app,
+        "GET",
+        "/account/identities",
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    // Created without one: the colours of their positions, as before.
+    let colours: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["color"].as_str().unwrap())
+        .collect();
+    assert_eq!(colours, ["amber", "coral", "rose"]);
+
+    let (status, j) = identity_request(
+        &app,
+        "PATCH",
+        &format!("/account/identities/{}", ids[0]),
+        Some(&cookie),
+        &xff.next(),
+        Some(serde_json::json!({ "color": "violet" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["color"], "violet");
+    let (status, _) = identity_request(
+        &app,
+        "PATCH",
+        &format!("/account/identities/{}", ids[0]),
+        Some(&cookie),
+        &xff.next(),
+        Some(serde_json::json!({ "color": "#ff0000" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_multi_identity_service_sees_a_projection_only_where_the_operator_allows_it() {
+    use brigid_store::{MultiIdentityDecision, MultiIdentityPolicy};
+    let state = make_state().await;
+    let app = build_router(Arc::clone(&state));
+    let xff = Addresses::new("10.124");
+    let (cookie, account, ids) = signed_in_account(&app, "several@localhost", "10.124.200").await;
+    let (public, personal, work) = (ids[0], ids[1], ids[2]);
+    let (status, j) = set_attributes(
+        &app,
+        &cookie,
+        personal,
+        serde_json::json!({ "email": "ada@example.org" }),
+        &xff.next(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let chats = multi_identity_client(&state, "Chats").await;
+    let ask = "&scope=openid+email";
+
+    // Nobody chose: off. The service is a normal application.
+    let request = begin_authorization(&app, &chats, ask, &xff.next()).await;
+    let (_, view) = identity_request(
+        &app,
+        "GET",
+        &format!("/auth/authorize/{request}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(view["multi_identity"], false, "{view}");
+    let (status, j) = answer_several(
+        &app,
+        &request,
+        &cookie,
+        &[(personal, &["email"]), (work, &[])],
+        &xff.next(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{j}");
+
+    // `approved`, and this one not approved yet: still normal.
+    state
+        .store
+        .set_multi_identity_policy(MultiIdentityPolicy::Approved)
+        .await
+        .unwrap();
+    let (_, view) = identity_request(
+        &app,
+        "GET",
+        &format!("/auth/authorize/{request}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(view["multi_identity"], false, "{view}");
+
+    // Approved: the person may tick several identities.
+    state
+        .store
+        .set_multi_identity_decision(&chats, Some(MultiIdentityDecision::Approved))
+        .await
+        .unwrap();
+    let (_, view) = identity_request(
+        &app,
+        "GET",
+        &format!("/auth/authorize/{request}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(view["multi_identity"], true, "{view}");
+    assert_eq!(view["projection"], serde_json::json!([]));
+    let (status, j) = answer_several(
+        &app,
+        &request,
+        &cookie,
+        &[(personal, &["email"]), (work, &[])],
+        &xff.next(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let claims = claims_from(&app, &state, &chats, &j["redirect_to"], &xff.next()).await;
+
+    // `sub` is the projection's own identifier, derived for this service.
+    let projection = state
+        .store
+        .fetch_projection(account, &chats)
+        .await
+        .unwrap()
+        .unwrap();
+    let psid = brigid_identity::projection_psid(projection.id, &chats, &state.vsid_salt);
+    assert_eq!(claims["sub"], psid.as_str());
+    assert!(claims.get("email").is_none(), "attributes are per identity");
+    let listed = claims["brigid_identities"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{claims}");
+    assert_eq!(
+        listed[0],
+        serde_json::json!({
+            "sub": brigid_identity::identity_vsid(personal, &chats, &state.vsid_salt).as_str(),
+            "name": "Personal",
+            "icon": "icon:ph:user",
+            "color": "coral",
+            "email": "ada@example.org",
+            "email_verified": false,
+        })
+    );
+    assert_eq!(listed[1]["name"], "Work");
+    assert_eq!(listed[1].as_object().unwrap().len(), 4, "{claims}");
+    // Public was not ticked: nothing of it is sent.
+    let sent = claims.to_string();
+    assert!(!sent.contains("Public"));
+    assert!(
+        !sent.contains(brigid_identity::identity_vsid(public, &chats, &state.vsid_salt).as_str())
+    );
+
+    // The next request shows what the person ticked.
+    let request = begin_authorization(&app, &chats, ask, &xff.next()).await;
+    let (_, view) = identity_request(
+        &app,
+        "GET",
+        &format!("/auth/authorize/{request}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        view["projection"],
+        serde_json::json!([personal.to_string(), work.to_string()])
+    );
+    // Unticking Work removes it.
+    let (status, j) = answer_several(
+        &app,
+        &request,
+        &cookie,
+        &[(personal, &["email"])],
+        &xff.next(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let claims = claims_from(&app, &state, &chats, &j["redirect_to"], &xff.next()).await;
+    assert_eq!(claims["sub"], psid.as_str(), "the same projection");
+    assert_eq!(claims["brigid_identities"].as_array().unwrap().len(), 1);
+
+    // Another service shown the same identity: an unrelated identifier.
+    let podcasts = multi_identity_client(&state, "Podcasts").await;
+    state
+        .store
+        .set_multi_identity_policy(MultiIdentityPolicy::All)
+        .await
+        .unwrap();
+    let request = begin_authorization(&app, &podcasts, "", &xff.next()).await;
+    let (status, j) =
+        answer_several(&app, &request, &cookie, &[(personal, &[])], &xff.next()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let other = claims_from(&app, &state, &podcasts, &j["redirect_to"], &xff.next()).await;
+    assert_ne!(other["sub"], claims["sub"]);
+    assert_ne!(
+        other["brigid_identities"][0]["sub"],
+        claims["brigid_identities"][0]["sub"]
+    );
+
+    // Refused by the operator: a normal application again, one identity.
+    state
+        .store
+        .set_multi_identity_decision(&podcasts, Some(MultiIdentityDecision::Refused))
+        .await
+        .unwrap();
+    let request = begin_authorization(&app, &podcasts, "", &xff.next()).await;
+    let code = approve(&app, &request, &cookie, personal, &xff.next()).await;
+    let redirect = serde_json::json!(format!("{REDIRECT}?code={code}"));
+    let normal = claims_from(&app, &state, &podcasts, &redirect, &xff.next()).await;
+    assert_eq!(
+        normal["sub"],
+        brigid_identity::identity_vsid(personal, &podcasts, &state.vsid_salt).as_str()
+    );
+    assert!(normal.get("brigid_identities").is_none());
+}
+
+#[tokio::test]
+async fn a_projection_is_changed_and_withdrawn_from_the_account_one_service_at_a_time() {
+    use brigid_store::MultiIdentityPolicy;
+    let state = make_state().await;
+    let app = build_router(Arc::clone(&state));
+    let xff = Addresses::new("10.125");
+    let (cookie, _, ids) = signed_in_account(&app, "projection@localhost", "10.125.200").await;
+    let (other, _, others) = signed_in_account(&app, "someone@localhost", "10.125.201").await;
+    let (personal, work) = (ids[1], ids[2]);
+    state
+        .store
+        .set_multi_identity_policy(MultiIdentityPolicy::All)
+        .await
+        .unwrap();
+    let chats = multi_identity_client(&state, "Chats").await;
+    let encoded: String = url::form_urlencoded::byte_serialize(chats.as_bytes()).collect();
+
+    // Nothing yet: a projection is made on the service's page, not here.
+    let (status, _) = identity_request(
+        &app,
+        "PUT",
+        &format!("/account/projections/{encoded}/identities/{personal}"),
+        Some(&cookie),
+        &xff.next(),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let request = begin_authorization(&app, &chats, "", &xff.next()).await;
+    let (status, j) =
+        answer_several(&app, &request, &cookie, &[(personal, &[])], &xff.next()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+
+    // Another look for this service only, and Work added.
+    let (status, j) = identity_request(
+        &app,
+        "PUT",
+        &format!("/account/projections/{encoded}/identities/{personal}"),
+        Some(&cookie),
+        &xff.next(),
+        Some(serde_json::json!({ "name": "Maison", "logo": "icon:ph:leaf", "color": "green" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["identities"][0]["name"], "Maison");
+    assert_eq!(j["manage_uri"], "https://shop.example/settings");
+    let (status, j) = identity_request(
+        &app,
+        "PUT",
+        &format!("/account/projections/{encoded}/identities/{work}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    // Someone else's identity cannot be added; a bad colour is refused.
+    let (status, _) = identity_request(
+        &app,
+        "PUT",
+        &format!("/account/projections/{encoded}/identities/{}", others[0]),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = identity_request(
+        &app,
+        "PUT",
+        &format!("/account/projections/{encoded}/identities/{work}"),
+        Some(&cookie),
+        &xff.next(),
+        Some(serde_json::json!({ "color": "red" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // The other account sees nothing of it.
+    let (_, theirs) = identity_request(
+        &app,
+        "GET",
+        "/account/projections",
+        Some(&other),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(theirs, serde_json::json!([]));
+
+    // A sign-in that asks for no page gives the projection as it is now.
+    let request = begin_authorization(&app, &chats, "&prompt=none", &xff.next()).await;
+    let (status, j) = identity_request(
+        &app,
+        "POST",
+        &format!("/auth/authorize/{request}/silent"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let claims = claims_from(&app, &state, &chats, &j["redirect_to"], &xff.next()).await;
+    let listed = claims["brigid_identities"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{claims}");
+    assert_eq!(listed[0]["name"], "Maison");
+    assert_eq!(listed[0]["icon"], "icon:ph:leaf");
+    assert_eq!(listed[0]["color"], "green");
+    assert_eq!(listed[1]["name"], "Work");
+
+    // Taken back as in brig·id.
+    let (status, j) = identity_request(
+        &app,
+        "PUT",
+        &format!("/account/projections/{encoded}/identities/{personal}"),
+        Some(&cookie),
+        &xff.next(),
+        Some(serde_json::json!({ "name": "", "logo": "", "color": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["identities"][0]["name"], "Personal");
+    assert_eq!(j["identities"][0]["appearance"], serde_json::json!({}));
+
+    // Work removed, then the whole projection withdrawn.
+    let (status, _) = identity_request(
+        &app,
+        "DELETE",
+        &format!("/account/projections/{encoded}/identities/{work}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list) = identity_request(
+        &app,
+        "GET",
+        "/account/projections",
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(list[0]["identities"].as_array().unwrap().len(), 1, "{list}");
+    let (status, _) = identity_request(
+        &app,
+        "DELETE",
+        &format!("/account/projections/{encoded}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list) = identity_request(
+        &app,
+        "GET",
+        "/account/projections",
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(list, serde_json::json!([]));
+    let (_, applications) = identity_request(
+        &app,
+        "GET",
+        &format!("/account/identities/{personal}/applications"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        applications,
+        serde_json::json!([]),
+        "everything recorded is gone"
+    );
+
+    // Nothing to give without a page any more.
+    let request = begin_authorization(&app, &chats, "&prompt=none", &xff.next()).await;
+    let (_, j) = identity_request(
+        &app,
+        "POST",
+        &format!("/auth/authorize/{request}/silent"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        query_of(j["redirect_to"].as_str().unwrap())["error"],
+        "interaction_required"
+    );
 }

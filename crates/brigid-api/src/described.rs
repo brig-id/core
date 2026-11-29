@@ -117,6 +117,8 @@ struct RawDocument {
     jwks: Option<serde_json::Value>,
     client_secret: Option<serde_json::Value>,
     brigid_attributes: Option<BTreeMap<String, String>>,
+    brigid_multi_identity: Option<bool>,
+    brigid_manage_uri: Option<String>,
 }
 
 /// Read and check the document published at `client_id`, read at `now`
@@ -220,6 +222,21 @@ pub fn parse_document(client_id: &Url, body: &[u8], now: i64) -> Result<Client, 
         attributes.insert(attribute, need);
     }
 
+    // The settings address is the client's own: on its origin, so that a
+    // client cannot send people to someone else's page from the account.
+    let manage_uri = match raw.brigid_manage_uri {
+        None => None,
+        Some(uri) => {
+            let url = Url::parse(&uri)
+                .ok()
+                .filter(|u| u.scheme() == "https" && u.origin() == client_id.origin())
+                .ok_or_else(|| {
+                    invalid("brigid_manage_uri must be an https URL on the origin of the client_id")
+                })?;
+            Some(url.to_string())
+        }
+    };
+
     let https = |uri: Option<String>| {
         uri.and_then(|u| Url::parse(&u).ok())
             .filter(|u| u.scheme() == "https")
@@ -232,6 +249,8 @@ pub fn parse_document(client_id: &Url, body: &[u8], now: i64) -> Result<Client, 
         confidential: auth == ClientAuth::PrivateKeyJwt,
         attributes,
         created_at: now,
+        multi_identity: raw.brigid_multi_identity.unwrap_or(false),
+        manage_uri,
         document: Some(ClientDocument {
             application_type,
             auth,

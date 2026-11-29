@@ -430,6 +430,7 @@ where
 {
     let name = brigid_identity::validate_name(&identity.name)?;
     brigid_identity::validate_logo(&identity.logo)?;
+    brigid_identity::validate_color(&identity.color)?;
     let description = match &identity.description {
         Some(d) => brigid_identity::validate_description(d)?,
         None => None,
@@ -438,8 +439,8 @@ where
     let key = user_key(master, &identity.account_id)?;
     let done = sqlx::query(
         "INSERT INTO identities \
-         (id, account_id, name, logo, description, attributes, created_at, updated_at) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
+         (id, account_id, name, logo, description, attributes, created_at, updated_at, color) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $12 \
          WHERE CAST($9 AS BIGINT) IS NULL \
             OR (SELECT COUNT(*) FROM identities WHERE account_id = $10) < CAST($11 AS BIGINT)",
     )
@@ -454,6 +455,7 @@ where
     .bind(within.map(i64::from))
     .bind(identity.account_id.to_string())
     .bind(within.map(i64::from))
+    .bind(&identity.color)
     .execute(executor)
     .await
     .map_err(map_sqlx_unique)?;
@@ -493,6 +495,7 @@ fn identity_from_row(master: &MasterKey, row: &sqlx::any::AnyRow) -> Result<Iden
         account_id,
         name,
         logo: row.try_get("logo")?,
+        color: row.try_get("color")?,
         description,
         attributes,
         created_at: parse("created_at")?,
@@ -504,7 +507,7 @@ fn identity_from_row(master: &MasterKey, row: &sqlx::any::AnyRow) -> Result<Iden
 /// A macro, so that every query stays a string fixed at compile time.
 macro_rules! identity_columns {
     () => {
-        "id, account_id, name, logo, description, attributes, created_at, updated_at"
+        "id, account_id, name, logo, color, description, attributes, created_at, updated_at"
     };
 }
 
@@ -544,7 +547,7 @@ pub async fn fetch_identities(
     rows.iter().map(|r| identity_from_row(master, r)).collect()
 }
 
-/// Change an identity's labels (name, logo, description) and its attributes,
+/// Change an identity's labels (name, logo, colour, description) and its attributes,
 /// and bump `updated_at`. [`Error::NotFound`] when the identity does not
 /// exist or belongs to another account.
 pub async fn update_identity(
@@ -554,6 +557,7 @@ pub async fn update_identity(
 ) -> Result<()> {
     let name = brigid_identity::validate_name(&identity.name)?;
     brigid_identity::validate_logo(&identity.logo)?;
+    brigid_identity::validate_color(&identity.color)?;
     let description = match &identity.description {
         Some(d) => brigid_identity::validate_description(d)?,
         None => None,
@@ -562,7 +566,7 @@ pub async fn update_identity(
     let key = user_key(master, &identity.account_id)?;
     let result = sqlx::query(
         "UPDATE identities SET name = $1, logo = $2, description = $3, attributes = $4, \
-         updated_at = $5 WHERE id = $6 AND account_id = $7",
+         updated_at = $5, color = $8 WHERE id = $6 AND account_id = $7",
     )
     .bind(enc(&key, name.as_bytes())?)
     .bind(&identity.logo)
@@ -571,6 +575,7 @@ pub async fn update_identity(
     .bind(fmt_time(OffsetDateTime::now_utc())?)
     .bind(identity.id.to_string())
     .bind(identity.account_id.to_string())
+    .bind(&identity.color)
     .execute(pool)
     .await?;
     if result.rows_affected() == 0 {
@@ -1562,6 +1567,8 @@ impl EncryptedStore {
             attributes: BTreeMap::new(),
             created_at: now_unix(),
             document: None,
+            multi_identity: false,
+            manage_uri: None,
         };
         sqlx::query(
             "INSERT INTO clients (client_id, name, redirect_uris, secret_hash, created_at) \
@@ -1581,7 +1588,8 @@ impl EncryptedStore {
     pub async fn fetch_client(&self, client_id: &str) -> Result<Option<Client>> {
         let row = sqlx::query(
             "SELECT client_id, name, redirect_uris, CASE WHEN secret_hash IS NOT NULL THEN 1 ELSE 0 END AS confidential, \
-             attributes, created_at, document FROM clients WHERE client_id = $1",
+             attributes, created_at, document, multi_identity, manage_uri \
+             FROM clients WHERE client_id = $1",
         )
         .bind(client_id)
         .fetch_optional(&self.pool)
@@ -1593,7 +1601,8 @@ impl EncryptedStore {
     pub async fn list_clients(&self) -> Result<Vec<Client>> {
         sqlx::query(
             "SELECT client_id, name, redirect_uris, CASE WHEN secret_hash IS NOT NULL THEN 1 ELSE 0 END AS confidential, \
-             attributes, created_at, document FROM clients ORDER BY created_at, client_id",
+             attributes, created_at, document, multi_identity, manage_uri \
+             FROM clients ORDER BY created_at, client_id",
         )
         .fetch_all(&self.pool)
         .await?
@@ -1644,10 +1653,12 @@ impl EncryptedStore {
         };
         sqlx::query(
             "INSERT INTO clients (client_id, name, redirect_uris, secret_hash, created_at, \
-             attributes, document) VALUES ($1, $2, $3, NULL, $4, $5, $6) \
+             attributes, document, multi_identity, manage_uri) \
+             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8) \
              ON CONFLICT (client_id) DO UPDATE SET name = excluded.name, \
              redirect_uris = excluded.redirect_uris, attributes = excluded.attributes, \
-             document = excluded.document WHERE clients.document IS NOT NULL",
+             document = excluded.document, multi_identity = excluded.multi_identity, \
+             manage_uri = excluded.manage_uri WHERE clients.document IS NOT NULL",
         )
         .bind(&client.client_id)
         .bind(&client.name)
@@ -1655,9 +1666,39 @@ impl EncryptedStore {
         .bind(client.created_at)
         .bind(serde_json::to_string(&client.attributes).map_err(|_| Error::InvalidBlob)?)
         .bind(serde_json::to_string(document).map_err(|_| Error::InvalidBlob)?)
+        .bind(i64::from(client.multi_identity))
+        .bind(client.manage_uri.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Say whether a registered client is a multi-identity service, and
+    /// where its settings are. Returns whether it exists. A client that
+    /// describes itself says it in its document.
+    pub async fn set_client_multi_identity(
+        &self,
+        client_id: &str,
+        multi_identity: bool,
+        manage_uri: Option<&str>,
+    ) -> Result<bool> {
+        if let Some(uri) = manage_uri {
+            let url = url::Url::parse(uri)
+                .map_err(|_| Error::InvalidClient("the settings address must be a URL"))?;
+            if url.scheme() != "https" {
+                return Err(Error::InvalidClient("the settings address must use https"));
+            }
+        }
+        let done = sqlx::query(
+            "UPDATE clients SET multi_identity = $1, manage_uri = $2 \
+             WHERE client_id = $3 AND document IS NULL",
+        )
+        .bind(i64::from(multi_identity))
+        .bind(manage_uri)
+        .bind(client_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Which clients that describe themselves are accepted. `open` until the
@@ -2029,6 +2070,8 @@ fn client_from_row(row: &sqlx::any::AnyRow) -> Result<Client> {
             .try_get::<Option<String>, _>("document")?
             .map(|document| serde_json::from_str(&document).map_err(|_| Error::InvalidBlob))
             .transpose()?,
+        multi_identity: row.try_get::<i64, _>("multi_identity")? != 0,
+        manage_uri: row.try_get("manage_uri")?,
     })
 }
 
@@ -2256,6 +2299,7 @@ mod tests {
             account_id,
             name: "Secret Persona".to_string(),
             logo: "icon:ph:rocket-launch".to_string(),
+            color: "amber".into(),
             description: Some("only my friends know".to_string()),
             attributes: Attributes::from([
                 (Attribute::GivenName, "Hypatia".to_string()),
@@ -3345,6 +3389,7 @@ mod tests {
             account_id,
             name: name.into(),
             logo: "icon:ph:user".into(),
+            color: "amber".into(),
             description: None,
             attributes: Attributes::new(),
             created_at: OffsetDateTime::now_utc(),
@@ -3854,6 +3899,8 @@ mod tests {
             confidential: false,
             attributes: BTreeMap::from([(Attribute::Email, Need::Optional)]),
             created_at: 100,
+            multi_identity: false,
+            manage_uri: None,
             document: Some(crate::model::ClientDocument {
                 application_type: crate::model::ApplicationType::Web,
                 auth: crate::model::ClientAuth::None,

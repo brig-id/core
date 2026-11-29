@@ -7,5 +7,6 @@ pub mod authorize;
 pub mod discovery;
 pub mod health;
 pub mod identities;
+pub mod projections;
 pub mod recovery;
 pub mod token;

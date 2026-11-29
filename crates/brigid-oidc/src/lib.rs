@@ -9,4 +9,4 @@ pub mod token;
 pub use discovery::{Jwk, JwkSet, OpenIDConfiguration, build_jwks, build_openid_configuration};
 pub use error::{Error, Result};
 pub use key::{OidcSigningKey, jwk_thumbprint};
-pub use token::{Claims, IssuanceParams, issue_token};
+pub use token::{AttributeClaims, Claims, IssuanceParams, ProjectedClaims, issue_token};

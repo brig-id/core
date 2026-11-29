@@ -158,6 +158,31 @@ pub struct IssuedCode {
     pub attributes: Attributes,
     /// Unix time of the passkey ceremony behind the session.
     pub auth_time: i64,
+    /// For a multi-identity service: the projection the token is for, with
+    /// what each identity gives, fixed when the code is issued. `identity_id`
+    /// and `attributes` above are then those of its first identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<CodeProjection>,
+}
+
+/// What a code issued for a projection will give.
+#[derive(Serialize, Deserialize)]
+pub struct CodeProjection {
+    /// What the PSID is derived from.
+    pub id: Uuid,
+    pub identities: Vec<CodeIdentity>,
+}
+
+/// One identity of a projection, as the token will carry it.
+#[derive(Serialize, Deserialize)]
+pub struct CodeIdentity {
+    pub identity_id: Uuid,
+    /// Its appearance for that service.
+    pub name: String,
+    pub logo: String,
+    pub color: String,
+    /// The attributes accepted for it, with these exact values.
+    pub attributes: Attributes,
 }
 
 /// The log of administrative actions is kept twelve months unless the

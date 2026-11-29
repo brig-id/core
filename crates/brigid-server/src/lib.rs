@@ -140,6 +140,22 @@ pub enum Command {
         policy: Option<String>,
     },
 
+    /// Say which multi-identity services may see several identities of a
+    /// person together: `off` (none), `approved` (those approved with
+    /// `--approve`) or `all` (any, except those refused). Until it is
+    /// chosen, a server treats it as `off`. Without a value, prints the
+    /// current one. An administrator sets the same from the interface.
+    MultiIdentity {
+        /// `off`, `approved` or `all`.
+        policy: Option<String>,
+        /// Approve a service by its `client_id`.
+        #[arg(long, value_name = "CLIENT_ID")]
+        approve: Vec<String>,
+        /// Refuse a service by its `client_id`.
+        #[arg(long, value_name = "CLIENT_ID")]
+        refuse: Vec<String>,
+    },
+
     /// Set what one account, or one address, can create on this server.
     /// Without arguments, prints each limit as
     /// `name<TAB>value<TAB>default<TAB>max`. An administrator sets the same
@@ -740,6 +756,16 @@ async fn announce_administration(edition: &Edition, nodes: Nodes, state: &AppSta
         Err(e) => tracing::error!(error = %e, "the administration log could not be purged"),
     }
 
+    // Nobody chose which services may see several identities of a person
+    // together (model.md §4): it is off, and the log says how to choose.
+    match store.multi_identity_policy_chosen().await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            "multi-identity services are off until chosen: `{name} multi-identity off|approved|all`, or the administration"
+        ),
+        Err(e) => tracing::error!(error = %e, "the multi-identity setting could not be read"),
+    }
+
     let administrators = store
         .count_administrators()
         .await
@@ -812,6 +838,68 @@ async fn signup_command(
         .await
         .expect("failed to read who may sign up");
     println!("{}", current.as_str());
+}
+
+/// Handles `multi-identity [policy] [--approve ID]... [--refuse ID]...`.
+async fn multi_identity_command(
+    edition: &Edition,
+    nodes: Nodes,
+    db: &config::Database,
+    policy: Option<&str>,
+    approve: &[String],
+    refuse: &[String],
+) {
+    use brigid_store::{MultiIdentityDecision, MultiIdentityPolicy};
+    let store = open_store(nodes, db, load_master_key(edition)).await;
+    let log = |action: &str, detail: String| brigid_store::AdminAction {
+        action: action.into(),
+        actor: None,
+        account: None,
+        detail: Some(detail),
+    };
+    if let Some(value) = policy {
+        let policy = MultiIdentityPolicy::parse(value)
+            .unwrap_or_else(|| fail(&format!("{value} is not off, approved or all.")));
+        store
+            .set_multi_identity_policy(policy)
+            .await
+            .expect("failed to set which services may see several identities");
+        store
+            .log_admin_action(&log("multi_identity.policy", policy.as_str().to_owned()))
+            .await
+            .expect("failed to log the change");
+    }
+    for (ids, decision) in [
+        (approve, MultiIdentityDecision::Approved),
+        (refuse, MultiIdentityDecision::Refused),
+    ] {
+        for id in ids {
+            store
+                .set_multi_identity_decision(id, Some(decision))
+                .await
+                .expect("failed to record the decision");
+            store
+                .log_admin_action(&log(
+                    "multi_identity.decision",
+                    format!("{} {id}", decision.as_str()),
+                ))
+                .await
+                .expect("failed to log the change");
+        }
+    }
+    let current = store
+        .multi_identity_policy()
+        .await
+        .expect("failed to read which services may see several identities");
+    let chosen = store
+        .multi_identity_policy_chosen()
+        .await
+        .expect("failed to read which services may see several identities");
+    if chosen {
+        println!("{}", current.as_str());
+    } else {
+        println!("{} (not chosen yet)", current.as_str());
+    }
 }
 
 /// Handles `limits [set <name> <value>]`. One limit per line on standard
@@ -1321,6 +1409,16 @@ async fn run_as(
     if let Some(Command::Signup { policy }) = &cli.command {
         let db = load_database(cli.config.as_deref());
         signup_command(edition, nodes, &db, policy.as_deref()).await;
+        return;
+    }
+    if let Some(Command::MultiIdentity {
+        policy,
+        approve,
+        refuse,
+    }) = &cli.command
+    {
+        let db = load_database(cli.config.as_deref());
+        multi_identity_command(edition, nodes, &db, policy.as_deref(), approve, refuse).await;
         return;
     }
     if let Some(Command::Admin {

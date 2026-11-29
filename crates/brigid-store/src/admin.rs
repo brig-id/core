@@ -1026,6 +1026,7 @@ mod tests {
                 account_id: id,
                 name: "Work".into(),
                 logo: "icon:ph:briefcase".into(),
+                color: "amber".into(),
                 description: None,
                 attributes: Default::default(),
                 created_at: now,

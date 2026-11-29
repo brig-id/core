@@ -52,6 +52,14 @@ pub fn identity_vsid(identity_id: Uuid, client_id: &str, secret: &[u8]) -> Vsid 
     derive_subject(b"brigid-vsid-v2", identity_id, client_id, secret)
 }
 
+/// The PSID of projection `projection_id` at relying party `client_id`
+/// (`info` label `brigid-projection-v1`, spec `protocol.md` §2): the `sub`
+/// a multi-identity service receives. Derived like a VSID, under another
+/// label, so that it never equals the VSID of any identity.
+pub fn projection_psid(projection_id: Uuid, client_id: &str, secret: &[u8]) -> Vsid {
+    derive_subject(b"brigid-projection-v1", projection_id, client_id, secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +118,19 @@ mod tests {
         let v = identity_vsid(id(1), "https://rp.example", &SECRET);
         assert_eq!(v.as_str().len(), 43);
         assert_eq!(v.as_str(), KNOWN_VSID, "VSID v2 formula changed");
+    }
+
+    #[test]
+    fn a_psid_is_not_a_vsid_and_depends_on_the_client() {
+        let psid = projection_psid(id(1), "https://rp.example", &SECRET);
+        assert_eq!(psid.as_str().len(), 43);
+        assert_ne!(psid, identity_vsid(id(1), "https://rp.example", &SECRET));
+        assert_ne!(
+            psid,
+            projection_psid(id(1), "https://other.example", &SECRET)
+        );
+        assert_ne!(psid, projection_psid(id(2), "https://rp.example", &SECRET));
+        assert_eq!(psid, projection_psid(id(1), "https://rp.example", &SECRET));
     }
 
     // Recomputed independently (Python hmac + sha3_256, HKDF per RFC 5869).

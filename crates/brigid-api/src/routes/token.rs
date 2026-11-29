@@ -10,8 +10,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64ct::{Base64, Encoding};
-use brigid_identity::identity_vsid;
-use brigid_oidc::{IssuanceParams, issue_token};
+use brigid_identity::{identity_vsid, projection_psid};
+use brigid_oidc::{AttributeClaims, IssuanceParams, ProjectedClaims, issue_token};
 use serde_json::json;
 
 use brigid_store::{Client, ClientAuth};
@@ -232,15 +232,45 @@ async fn exchange(
     if suspended {
         return Err(TokenError::invalid_grant());
     }
-    // The identity may have been deleted since the person chose it.
-    state
-        .store
-        .fetch_identity(code.account_id, code.identity_id)
-        .await
-        .map_err(TokenError::internal)?
-        .ok_or_else(TokenError::invalid_grant)?;
-
-    let vsid = identity_vsid(code.identity_id, &client.client_id, &state.vsid_salt);
+    // The identities may have been deleted since the person chose them: a
+    // projection gives the ones that remain, and nothing if none does.
+    let mut identities = Vec::new();
+    let vsid = match &code.projection {
+        None => {
+            state
+                .store
+                .fetch_identity(code.account_id, code.identity_id)
+                .await
+                .map_err(TokenError::internal)?
+                .ok_or_else(TokenError::invalid_grant)?;
+            identity_vsid(code.identity_id, &client.client_id, &state.vsid_salt)
+        }
+        Some(projection) => {
+            for entry in &projection.identities {
+                let present = state
+                    .store
+                    .fetch_identity(code.account_id, entry.identity_id)
+                    .await
+                    .map_err(TokenError::internal)?
+                    .is_some();
+                if present {
+                    identities.push(ProjectedClaims {
+                        sub: identity_vsid(entry.identity_id, &client.client_id, &state.vsid_salt)
+                            .to_string(),
+                        name: entry.name.clone(),
+                        icon: entry.logo.clone(),
+                        color: entry.color.clone(),
+                        attributes: AttributeClaims::of(&entry.attributes),
+                    });
+                }
+            }
+            if identities.is_empty() {
+                return Err(TokenError::invalid_grant());
+            }
+            projection_psid(projection.id, &client.client_id, &state.vsid_salt)
+        }
+    };
+    let no_attributes = brigid_identity::Attributes::new();
     let id_token = issue_token(
         &IssuanceParams {
             vsid: &vsid,
@@ -250,8 +280,13 @@ async fn exchange(
             auth_time: code.auth_time,
             ttl_secs: ID_TOKEN_TTL_SECS,
             // What the person accepted when the code was issued, with the
-            // values they saw.
-            attributes: &code.attributes,
+            // values they saw. For a projection, they are per identity.
+            attributes: if code.projection.is_some() {
+                &no_attributes
+            } else {
+                &code.attributes
+            },
+            identities: &identities,
         },
         &state.oidc_key(),
         helpers4::time::unix_now().map_or(0, |secs| secs as i64),
