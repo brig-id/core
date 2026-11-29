@@ -592,6 +592,41 @@ pub async fn delete_identity(pool: &AnyPool, account_id: Uuid, identity_id: Uuid
     Ok(())
 }
 
+/// Puts a SQLite file in write-ahead-log mode, before the pool opens it.
+///
+/// In SQLite's default rollback-journal mode a reader holds a lock that
+/// stops a writer from committing, and the connections of one pool wait on
+/// each other: under a few concurrent sign-ups, requests waited out the
+/// five-second busy timeout and failed with "database is locked" (measured
+/// with `brigid-bench`, core#135). In WAL mode readers never block the
+/// writer, and writers wait on each other only for the commit.
+///
+/// The mode is written in the file, so it holds for every later connection
+/// and for the tools that open the file (`backup` reads it through the
+/// online backup API; Litestream, beside grove, needs this mode and set it
+/// itself until now). It is set on a connection of its own, before any
+/// other is open, as changing it needs. A file opened read-only keeps its
+/// mode.
+async fn write_ahead_log(url: &str) -> Result<()> {
+    use sqlx::Connection as _;
+    if url.contains("mode=ro") {
+        return Ok(());
+    }
+    let mut conn = sqlx::AnyConnection::connect(url).await?;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(&mut conn)
+        .await?;
+    conn.close().await?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        // A file system without shared memory (a network share) refuses it.
+        Err(Error::Database(sqlx::Error::Configuration(
+            format!("SQLite refused write-ahead-log mode for this file (it stays {mode})").into(),
+        )))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // EncryptedStore wrapper
 // ---------------------------------------------------------------------------
@@ -601,6 +636,9 @@ pub async fn delete_identity(pool: &AnyPool, account_id: Uuid, identity_id: Uuid
 pub struct EncryptedStore {
     pub(crate) pool: AnyPool,
     pub(crate) master: MasterKey,
+    /// The database is SQLite: a transaction that writes starts with
+    /// `BEGIN IMMEDIATE` ([`Self::begin_write`]).
+    pub(crate) sqlite: bool,
 }
 
 impl EncryptedStore {
@@ -627,6 +665,7 @@ impl EncryptedStore {
         if let Some(connections) = connections {
             options = options.max_connections(connections.max(1));
         }
+        let sqlite = !crate::is_postgres(database_url);
         let pool = if crate::is_postgres(database_url) {
             // A request waits this long for the database, not the driver's
             // thirty seconds: while a database fails over, a node answers
@@ -640,13 +679,35 @@ impl EncryptedStore {
             // Restrict the pool to a single connection so all operations share the
             // same in-memory database (used in tests; does not affect file-backed DBs).
             options.max_connections(1).connect(database_url).await?
-        } else if database_url.contains('?') {
-            options.connect(database_url).await?
         } else {
             // The file is created when it is missing.
-            options.connect(&format!("{database_url}?mode=rwc")).await?
+            let url = if database_url.contains('?') {
+                database_url.to_owned()
+            } else {
+                format!("{database_url}?mode=rwc")
+            };
+            write_ahead_log(&url).await?;
+            options.connect(&url).await?
         };
-        Ok(Self { pool, master })
+        Ok(Self {
+            pool,
+            master,
+            sqlite,
+        })
+    }
+
+    /// A transaction that writes. On SQLite it takes the write lock when it
+    /// begins (`BEGIN IMMEDIATE`): a deferred transaction that reads first
+    /// and then writes fails at once with "database is locked" when another
+    /// connection wrote in between, without waiting (seen under load with
+    /// `brigid-bench`); an immediate one waits its turn like a single
+    /// statement. PostgreSQL needs nothing of the kind.
+    pub(crate) async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Any>> {
+        Ok(if self.sqlite {
+            self.pool.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            self.pool.begin().await?
+        })
     }
 
     /// Whether the database is PostgreSQL.
@@ -746,7 +807,7 @@ impl EncryptedStore {
     pub async fn add_oidc_signing_key(&self, kid: &str, seed: &[u8; 32]) -> Result<()> {
         let key = oidc_seed_key(&self.master)?;
         let now = fmt_time(OffsetDateTime::now_utc())?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("UPDATE oidc_keys SET retired_at = $1 WHERE retired_at IS NULL")
             .bind(&now)
             .execute(&mut *tx)
@@ -770,7 +831,7 @@ impl EncryptedStore {
     /// master key rotation re-encrypts it, so VSIDs survive the rotation.
     pub async fn vsid_secret(&self) -> Result<Zeroizing<[u8; 32]>> {
         let key = server_secret_key(&self.master)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let stored: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT value FROM server_secrets WHERE name = 'vsid'")
                 .fetch_optional(&mut *tx)
@@ -985,7 +1046,7 @@ impl EncryptedStore {
         let cred_key = user_key(&self.master, &cred.user_id)?;
         let cred_data_enc = enc(&cred_key, &cred.data)?;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
 
         sqlx::query(
             "INSERT INTO users (id, username, server, created_at, username_index) \
@@ -1126,7 +1187,7 @@ impl EncryptedStore {
         cred: &Credential,
     ) -> Result<bool> {
         let key = user_key(&self.master, &cred.user_id)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let consumed = sqlx::query(
             "UPDATE account_recovery SET recovery_index = NULL, recovery_id = NULL, \
              verifier = NULL, used_at = $1 WHERE user_id = $2 AND recovery_index = $3",
@@ -1167,7 +1228,7 @@ impl EncryptedStore {
     /// secret are stored, so issued tokens stay valid and every VSID keeps its
     /// value.
     pub async fn rotate_master_key(&mut self, new_master: MasterKey) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
 
         let user_rows = sqlx::query("SELECT id, username, server FROM users")
             .fetch_all(&mut *tx)
@@ -1810,7 +1871,7 @@ impl EncryptedStore {
     ) -> Result<Grant> {
         let key = user_key(&self.master, &account_id)?;
         let now = now_unix();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
 
         let owned: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM identities WHERE id = $1 AND account_id = $2")
@@ -1890,7 +1951,7 @@ impl EncryptedStore {
         attribute: Option<Attribute>,
     ) -> Result<()> {
         let key = user_key(&self.master, &account_id)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT g.identity_id, g.client_id, g.decisions, g.created_at, g.last_used_at \
              FROM grants g JOIN identities i ON i.id = g.identity_id \
@@ -2027,6 +2088,47 @@ mod tests {
 
     fn master() -> MasterKey {
         MasterKey::from_hex(&"ab".repeat(32)).unwrap()
+    }
+
+    /// A database in a file is in WAL mode, and concurrent writers do not
+    /// fail on each other: in rollback-journal mode some of these waited out
+    /// the busy timeout and got "database is locked".
+    #[tokio::test]
+    async fn a_file_database_is_in_wal_mode_and_takes_concurrent_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("b.db").display());
+        let store = std::sync::Arc::new(EncryptedStore::new(&url, master()).await.unwrap());
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let store = std::sync::Arc::clone(&store);
+            set.spawn(async move {
+                let user = User {
+                    id: Uuid::new_v4(),
+                    username: format!("u{}", Uuid::new_v4().simple()),
+                    server: "localhost".into(),
+                    created_at: OffsetDateTime::now_utc(),
+                };
+                store.store_user(&user).await?;
+                store.fetch_user(user.id).await
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            assert!(r.unwrap().unwrap().is_some());
+        }
+        drop(store);
+        // Opened again, it is still in WAL mode: the mode is in the file.
+        let again = EncryptedStore::new(&url, master()).await.unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&again.pool)
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
     }
 
     /// The schema is the one thing written twice. The second writing is

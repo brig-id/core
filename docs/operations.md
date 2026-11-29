@@ -43,9 +43,10 @@ Stop the server first. The command refuses, and changes nothing:
   this version hold a lock next to the database (`<database>.lock`, `flock`) while they
   run; `restore` takes it alone. A process that has the database open in WAL mode (an
   older server, Litestream, `sqlite3`) is seen by the write-ahead log that stays after
-  `restore` closes the database. **The limit:** a process of a version before this one,
-  with the database in rollback-journal mode (seedling's) and between two transactions,
-  holds nothing that can be seen. Stop the server before a restore; with grove, stop
+  `restore` closes the database. Every edition opens its SQLite file in WAL mode (the
+  file keeps it). **The limit:** a process of a version before this lock, with the
+  database still in rollback-journal mode and between two transactions, holds nothing
+  that can be seen. Stop the server before a restore; with grove, stop
   Litestream too;
 - when the file is not the database of a brig·id server, or its schema has a step this
   version does not know (a backup made by a newer version). An earlier schema is accepted:

@@ -79,7 +79,7 @@ impl EncryptedStore {
     /// unknown account; [`Error::LastAdministrator`] when withdrawing it
     /// would leave nobody to administer the server.
     pub async fn set_administrator(&self, account_id: Uuid, admin: bool) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let done = sqlx::query("UPDATE users SET admin = $1 WHERE id = $2")
             .bind(i64::from(admin))
             .bind(account_id.to_string())
@@ -99,7 +99,7 @@ impl EncryptedStore {
     /// the suspension is lifted. Nothing of it is deleted.
     /// [`Error::LastAdministrator`] when it is the last administrator.
     pub async fn suspend_account(&self, account_id: Uuid) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let done =
             sqlx::query("UPDATE users SET suspended_at = COALESCE(suspended_at, $1) WHERE id = $2")
                 .bind(now_unix())
@@ -134,7 +134,7 @@ impl EncryptedStore {
     /// [`delete_account`](Self::delete_account), but never the last
     /// administrator. Returns whether the account existed.
     pub async fn remove_account(&self, account_id: Uuid) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let had_one = administrators(&mut tx).await? > 0;
         let done = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(account_id.to_string())
@@ -240,7 +240,7 @@ impl EncryptedStore {
     /// link is not a usable administrator link; [`Error::NotFound`] when the
     /// account does not exist. Nothing changes in either case.
     pub async fn claim_administrator(&self, token: &str, account_id: Uuid) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         if spend_link(&mut tx, token).await? != Some(LinkKind::Admin) {
             return Err(Error::LinkSpent);
         }

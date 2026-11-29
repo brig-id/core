@@ -519,6 +519,7 @@ mod tests {
         let other = EncryptedStore {
             pool: store.pool.clone(),
             master: MasterKey::from_hex(&"cd".repeat(32)).unwrap(),
+            sqlite: store.sqlite,
         };
         assert!(other.kept("code", "a", 50).await.is_err());
     }
