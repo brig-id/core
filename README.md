@@ -22,6 +22,7 @@ application** to a server, it is standard OpenID Connect: see
 | [`brigid-api`](crates/brigid-api) | The HTTP routes: sign-in, account, administration, `/authorize`, `/token` |
 | [`brigid-server`](crates/brigid-server) | What an edition calls: configuration, operator commands, startup (one node, or one of several), the embedded interface, metrics |
 | [`brigid-ui-embed`](crates/brigid-ui-embed) | Build-time helper that puts the built [interface](https://github.com/brig-id/app) in an edition's executable |
+| [`brigid-bench`](crates/brigid-bench) | The load test of a running server, any edition: fill it, then hold a rate of sign-ins to a site. In no executable |
 
 Who calls whom; every cryptographic operation is
 [`brigid-crypto`](https://github.com/brig-id/crypto)'s:
