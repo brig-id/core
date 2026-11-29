@@ -1440,9 +1440,12 @@ impl EncryptedStore {
         let now = now_unix();
         let expires_at = now + lifetime.as_secs() as i64;
         let idle_expires_at = (now + idle.as_secs() as i64).min(expires_at);
+        // One transaction, one commit: the three writes of a sign-in wait
+        // for the disk once, not three times.
+        let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM sessions WHERE expires_at <= $1 OR idle_expires_at <= $1")
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         sqlx::query(
             "INSERT INTO sessions \
@@ -1455,14 +1458,15 @@ impl EncryptedStore {
         .bind(idle_expires_at)
         .bind(expires_at)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         // A passkey just opened a session: that is the account's last sign-in.
         sqlx::query("UPDATE users SET last_sign_in_at = $1 WHERE id = $2")
             .bind(now)
             .bind(account_id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(token)
     }
 

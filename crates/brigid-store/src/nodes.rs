@@ -244,7 +244,7 @@ mod tests {
     /// release's notes that the update interrupts). Then change this pair.
     #[test]
     fn a_new_schema_step_says_which_nodes_still_serve() {
-        assert_eq!((known_schema(), SERVES_NODES_FROM), (5, 5));
+        assert_eq!((known_schema(), SERVES_NODES_FROM), (6, 5));
     }
 
     #[tokio::test]
