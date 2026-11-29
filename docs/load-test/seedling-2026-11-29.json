@@ -1,0 +1,122 @@
+{
+  "fill": {
+    "accounts": 100,
+    "accounts_per_second": 14.105288268099217,
+    "identities": 1000,
+    "seconds": 7.089539618,
+    "sign_up": {
+      "count": 100,
+      "max_ms": 1942.53,
+      "mean_ms": 70.69,
+      "p50_ms": 16.66,
+      "p95_ms": 191.76,
+      "p99_ms": 768.76
+    }
+  },
+  "limits": {
+    "account": {
+      "identities": 200,
+      "list_identities": {
+        "count": 100,
+        "max_ms": 4.03,
+        "mean_ms": 3.02,
+        "p50_ms": 3.0,
+        "p95_ms": 3.55,
+        "p99_ms": 3.94
+      },
+      "one_more_identity_refused": true,
+      "one_more_passkey_refused": true,
+      "passkeys": 50,
+      "sign_in": {
+        "count": 100,
+        "max_ms": 12.15,
+        "mean_ms": 8.52,
+        "p50_ms": 8.76,
+        "p95_ms": 10.46,
+        "p99_ms": 11.81
+      }
+    },
+    "burst_from_one_address": {
+      "accepted": 2,
+      "refusal": {
+        "count": 18,
+        "max_ms": 1.4,
+        "mean_ms": 0.15,
+        "p50_ms": 0.08,
+        "p95_ms": 1.4,
+        "p99_ms": 1.4
+      },
+      "refused": 18,
+      "tried": 20
+    }
+  },
+  "machine": {
+    "cpu": "AMD Ryzen 5 6600H with Radeon Graphics",
+    "kernel": "7.0.0-43-generic",
+    "memory_mib": 14205,
+    "threads": 10
+  },
+  "peak": {
+    "approve": {
+      "count": 1081,
+      "max_ms": 10.9,
+      "mean_ms": 7.79,
+      "p50_ms": 7.87,
+      "p95_ms": 9.76,
+      "p99_ms": 10.4
+    },
+    "authorize": {
+      "count": 1081,
+      "max_ms": 2.33,
+      "mean_ms": 0.75,
+      "p50_ms": 0.74,
+      "p95_ms": 0.95,
+      "p99_ms": 1.06
+    },
+    "errors": {},
+    "linking_page": {
+      "count": 1081,
+      "max_ms": 11.01,
+      "mean_ms": 1.21,
+      "p50_ms": 1.18,
+      "p95_ms": 1.53,
+      "p99_ms": 1.7
+    },
+    "rate_per_second": 0.3,
+    "seconds": 3600.037256449,
+    "sign_in": {
+      "count": 1081,
+      "max_ms": 999.26,
+      "mean_ms": 18.3,
+      "p50_ms": 15.57,
+      "p95_ms": 20.06,
+      "p99_ms": 25.8
+    },
+    "sign_in_p95_under_300_ms": true,
+    "sign_in_to_a_site": {
+      "count": 1081,
+      "max_ms": 1007.35,
+      "mean_ms": 29.51,
+      "p50_ms": 27.19,
+      "p95_ms": 32.46,
+      "p99_ms": 37.5
+    },
+    "started": 1081,
+    "succeeded": 1081,
+    "token": {
+      "count": 1081,
+      "max_ms": 4.41,
+      "mean_ms": 0.84,
+      "p50_ms": 0.86,
+      "p95_ms": 1.13,
+      "p99_ms": 1.23
+    }
+  },
+  "server": {
+    "edition": "seedling",
+    "policy": "open",
+    "sign_up": true,
+    "version": "0.0.0"
+  },
+  "server_cpus": "0"
+}
