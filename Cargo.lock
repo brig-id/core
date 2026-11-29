@@ -508,6 +508,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "brigid-bench"
+version = "0.3.2"
+dependencies = [
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
+ "webauthn-authenticator-rs",
+ "webauthn-rs-proto",
+]
+
+[[package]]
 name = "brigid-crypto"
 version = "0.2.0"
 source = "git+https://github.com/brig-id/crypto?branch=main#56019ababd5791f274208d0945187b40944b4bea"

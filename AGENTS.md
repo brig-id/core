@@ -162,7 +162,7 @@ Format: `type(scope): <emoji> description`
 | `oidc` | `crates/brigid-oidc` |
 | `api` | `crates/brigid-api` |
 | `server` | `crates/brigid-server`, `crates/brigid-ui-embed` |
-| `workspace` | Root `Cargo.toml`, workspace-level changes |
+| `workspace` | Root `Cargo.toml`, workspace-level changes, `crates/brigid-bench` (the load test) |
 | `ci` | `.github/workflows/` |
 | `deps` | Dependency bumps |
 

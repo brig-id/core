@@ -7,6 +7,7 @@ members = [
     "crates/brigid-api",
     "crates/brigid-server",
     "crates/brigid-ui-embed",
+    "crates/brigid-bench",
 ]
 resolver = "2"
 

@@ -1,0 +1,25 @@
+[package]
+name = "brigid-bench"
+description = "Load test of a running brig·id server: fill it, then hold a rate of sign-ins to a site"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+# A tool for the operator's own measurements: it is in no edition's
+# executable and in no image.
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+url.workspace = true
+
+clap = { version = "4", features = ["derive"] }
+# The same client as the server's (rustls on aws-lc-rs), already in the tree.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# A passkey in software, as the integration tests of brigid-api use.
+webauthn-authenticator-rs = { version = "0.6", features = ["softpasskey"] }
+webauthn-rs-proto = "0.6"
