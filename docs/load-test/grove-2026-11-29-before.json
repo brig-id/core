@@ -1,0 +1,127 @@
+{
+  "fill": {
+    "accounts": 10000,
+    "accounts_per_second": 13.72818451645734,
+    "identities": 100000,
+    "seconds": 728.428437716,
+    "sign_up": {
+      "count": 10000,
+      "max_ms": 3873.43,
+      "mean_ms": 97.97,
+      "p50_ms": 27.35,
+      "p95_ms": 460.07,
+      "p99_ms": 1441.68
+    }
+  },
+  "limits": {
+    "account": {
+      "identities": 200,
+      "list_identities": {
+        "count": 100,
+        "max_ms": 7.02,
+        "mean_ms": 3.74,
+        "p50_ms": 3.67,
+        "p95_ms": 4.28,
+        "p99_ms": 4.95
+      },
+      "one_more_identity_refused": true,
+      "one_more_passkey_refused": true,
+      "passkeys": 50,
+      "sign_in": {
+        "count": 100,
+        "max_ms": 22.94,
+        "mean_ms": 11.92,
+        "p50_ms": 11.85,
+        "p95_ms": 12.87,
+        "p99_ms": 15.16
+      }
+    },
+    "burst_from_one_address": {
+      "accepted": 2,
+      "refusal": {
+        "count": 18,
+        "max_ms": 1.69,
+        "mean_ms": 0.19,
+        "p50_ms": 0.07,
+        "p95_ms": 1.69,
+        "p99_ms": 1.69
+      },
+      "refused": 18,
+      "tried": 20
+    }
+  },
+  "machine": {
+    "cpu": "AMD Ryzen 5 6600H with Radeon Graphics",
+    "kernel": "7.0.0-43-generic",
+    "memory_mib": 14205,
+    "threads": 10
+  },
+  "peak": {
+    "approve": {
+      "count": 91704,
+      "max_ms": 30001.0,
+      "mean_ms": 11643.17,
+      "p50_ms": 3859.66,
+      "p95_ms": 29881.52,
+      "p99_ms": 29985.66
+    },
+    "authorize": {
+      "count": 91704,
+      "max_ms": 7029.04,
+      "mean_ms": 1470.9,
+      "p50_ms": 467.28,
+      "p95_ms": 4043.64,
+      "p99_ms": 4419.27
+    },
+    "errors": {
+      "approve": 18,
+      "error sending request for url (http": 16242,
+      "login/finish": 30,
+      "the linking page": 7
+    },
+    "linking_page": {
+      "count": 91704,
+      "max_ms": 29992.1,
+      "mean_ms": 10229.72,
+      "p50_ms": 3307.82,
+      "p95_ms": 26322.71,
+      "p99_ms": 26919.76
+    },
+    "rate_per_second": 30.0,
+    "seconds": 3642.930194569,
+    "sign_in": {
+      "count": 91704,
+      "max_ms": 30002.28,
+      "mean_ms": 11682.1,
+      "p50_ms": 3874.14,
+      "p95_ms": 29872.13,
+      "p99_ms": 29984.48
+    },
+    "sign_in_p95_under_300_ms": false,
+    "sign_in_to_a_site": {
+      "count": 91704,
+      "max_ms": 108256.87,
+      "mean_ms": 40830.32,
+      "p50_ms": 13333.42,
+      "p95_ms": 103954.47,
+      "p99_ms": 104639.16
+    },
+    "started": 108001,
+    "succeeded": 91704,
+    "token": {
+      "count": 91704,
+      "max_ms": 18014.48,
+      "mean_ms": 5803.78,
+      "p50_ms": 1788.88,
+      "p95_ms": 15362.74,
+      "p99_ms": 15881.45
+    }
+  },
+  "server": {
+    "edition": "grove",
+    "policy": "open",
+    "sign_up": true,
+    "version": "0.0.0"
+  },
+  "server_cpus": "0-1"
+}
