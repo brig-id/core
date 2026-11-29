@@ -226,7 +226,7 @@ impl EncryptedStore {
 
     async fn copy_from(&self, from: &SqlitePool) -> Result<Vec<(String, u64)>> {
         let tables = tables(from).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
 
         // Checked inside the transaction that writes.
         let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")

@@ -125,7 +125,7 @@ impl EncryptedStore {
         if !self.postgres().await? {
             return Ok(Initialising { lock: None });
         }
-        let mut lock = self.pool.begin().await?;
+        let mut lock = self.begin_write().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(INITIALISATION_LOCK)
             .execute(&mut *lock)
