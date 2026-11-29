@@ -64,9 +64,42 @@ pub fn validate_logo(logo: &str) -> Result<()> {
     }
 }
 
+/// The colours an identity is drawn in (spec `model.md` §2): the six that
+/// white light splits into in the interface, in their order there.
+pub const COLORS: [&str; 6] = ["amber", "coral", "rose", "violet", "cyan", "green"];
+
+/// The colour an identity gets when none is given: the next one after the
+/// `count` identities the account already has, as the interface used to
+/// draw them from their position.
+pub fn default_color(count: usize) -> &'static str {
+    COLORS[count % COLORS.len()]
+}
+
+/// Validates a colour: one of [`COLORS`].
+pub fn validate_color(color: &str) -> Result<()> {
+    if COLORS.contains(&color) {
+        Ok(())
+    } else {
+        invalid("color must be one of amber, coral, rose, violet, cyan, green")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_is_one_of_six() {
+        for color in COLORS {
+            assert!(validate_color(color).is_ok());
+        }
+        for bad in ["", "Amber", "red", "#ff0000", "amber "] {
+            assert!(validate_color(bad).is_err(), "{bad} must be rejected");
+        }
+        assert_eq!(default_color(0), "amber");
+        assert_eq!(default_color(5), "green");
+        assert_eq!(default_color(6), "amber");
+    }
 
     #[test]
     fn name_is_trimmed_and_required() {

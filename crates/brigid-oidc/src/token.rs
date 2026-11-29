@@ -24,6 +24,59 @@ pub struct IssuanceParams<'a> {
     /// this relying party, with the values they accepted. Whoever calls
     /// decides that; this function writes what it is given.
     pub attributes: &'a Attributes,
+    /// For a multi-identity service (spec `model.md` §4): the identities of
+    /// the projection, `sub` being then its PSID. Empty for any other
+    /// client, and the claim is then absent.
+    pub identities: &'a [ProjectedClaims],
+}
+
+/// One identity of a projection, as a multi-identity service receives it in
+/// `brigid_identities`: its VSID there, its appearance there (never its
+/// description), and the attributes accepted for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedClaims {
+    pub sub: String,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+    #[serde(flatten)]
+    pub attributes: AttributeClaims,
+}
+
+/// The attributes of an identity under their claim names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeClaims {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoneinfo: Option<String>,
+}
+
+impl AttributeClaims {
+    /// `attributes` under their claim names, and `email_verified: false`
+    /// with `email`.
+    pub fn of(attributes: &Attributes) -> Self {
+        let attribute = |a: Attribute| attributes.get(&a).cloned();
+        Self {
+            given_name: attribute(Attribute::GivenName),
+            family_name: attribute(Attribute::FamilyName),
+            preferred_username: attribute(Attribute::PreferredUsername),
+            email: attribute(Attribute::Email),
+            email_verified: attribute(Attribute::Email).map(|_| false),
+            locale: attribute(Attribute::Locale),
+            zoneinfo: attribute(Attribute::Zoneinfo),
+        }
+    }
 }
 
 /// The claims of an ID token.
@@ -69,6 +122,9 @@ pub struct Claims {
     pub locale: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoneinfo: Option<String>,
+    /// For a multi-identity service only: the identities of the projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brigid_identities: Option<Vec<ProjectedClaims>>,
 }
 
 /// Issue an ID token signed with `key` (EdDSA). `now_unix` is the current
@@ -99,6 +155,7 @@ pub fn issue_token(
         email_verified: attribute(Attribute::Email).map(|_| false),
         locale: attribute(Attribute::Locale),
         zoneinfo: attribute(Attribute::Zoneinfo),
+        brigid_identities: (!params.identities.is_empty()).then(|| params.identities.to_vec()),
     };
     let mut header = Header::new(Algorithm::EdDSA);
     header.kid = Some(key.kid().to_string());
@@ -120,6 +177,7 @@ mod tests {
     fn params<'a>(vsid: &'a Vsid, nonce: Option<&'a str>) -> IssuanceParams<'a> {
         IssuanceParams {
             attributes: &NO_ATTRIBUTES,
+            identities: &[],
             vsid,
             issuer: "https://example.com",
             client_id: "test-client",
@@ -238,6 +296,60 @@ mod tests {
         assert!(json.get("email").is_none());
         assert!(json.get("email_verified").is_none());
         assert_eq!(json.as_object().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_projection_lists_its_identities_and_nothing_else() {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        let key = OidcSigningKey::generate();
+        let psid =
+            brigid_identity::projection_psid(Uuid::from_bytes([3; 16]), "test-client", &[7u8; 32]);
+        let identities = [
+            ProjectedClaims {
+                sub: test_vsid().to_string(),
+                name: "Maison".into(),
+                icon: "icon:ph:leaf".into(),
+                color: "amber".into(),
+                attributes: AttributeClaims::of(&Attributes::from([(
+                    Attribute::GivenName,
+                    "Ada".to_string(),
+                )])),
+            },
+            ProjectedClaims {
+                sub: "another".into(),
+                name: "Dev".into(),
+                icon: "icon:ph:code".into(),
+                color: "violet".into(),
+                attributes: AttributeClaims::default(),
+            },
+        ];
+        let mut p = params(&psid, None);
+        p.identities = &identities;
+        let jwt = issue_token(&p, &key, now()).unwrap();
+        let bytes = Base64UrlUnpadded::decode_vec(jwt.split('.').nth(1).unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(json["sub"], psid.as_str());
+        assert_eq!(
+            json.as_object().unwrap().len(),
+            8,
+            "the seven claims and the list"
+        );
+        let listed = json["brigid_identities"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        let first = listed[0].as_object().unwrap();
+        let keys: Vec<&str> = first.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["color", "given_name", "icon", "name", "sub"]);
+        assert_eq!(first["name"], "Maison");
+        assert_eq!(listed[1].as_object().unwrap().len(), 4);
+        assert_eq!(
+            verify(&jwt, &key).unwrap().brigid_identities.unwrap(),
+            identities
+        );
+
+        // A normal client gets no list.
+        let jwt = issue_token(&params(&test_vsid(), None), &key, now()).unwrap();
+        assert!(verify(&jwt, &key).unwrap().brigid_identities.is_none());
     }
 
     #[test]

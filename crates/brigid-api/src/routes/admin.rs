@@ -29,7 +29,7 @@ use axum::{
 use brigid_identity::{Attribute, Need};
 use brigid_store::{
     AdminAction, Client, ClientList, ClientPolicy, Error as StoreError, Limit, Link, LinkKind,
-    SignupPolicy,
+    MultiIdentityDecision, MultiIdentityPolicy, SignupPolicy,
 };
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
@@ -355,6 +355,11 @@ pub struct ApplicationView {
     /// For such an application: its logo, as it declares it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo_uri: Option<String>,
+    /// Whether it says it is a multi-identity service (model.md §4).
+    pub multi_identity: bool,
+    /// The address of its own settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manage_uri: Option<String>,
 }
 
 impl From<Client> for ApplicationView {
@@ -374,6 +379,8 @@ impl From<Client> for ApplicationView {
             confidential: c.confidential,
             attributes: c.attributes,
             created_at: c.created_at,
+            multi_identity: c.multi_identity,
+            manage_uri: c.manage_uri,
         }
     }
 }
@@ -512,6 +519,172 @@ pub async fn remove_application(
         Some(session.account.id),
         None,
         Some(client.name),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MultiIdentityChange {
+    pub multi_identity: bool,
+    #[serde(default)]
+    pub manage_uri: Option<String>,
+}
+
+/// `PUT /admin/applications/{client_id}/multi-identity`: whether a registered
+/// application is a multi-identity service, and where its settings are. An
+/// application that describes itself says it in its document.
+pub async fn set_application_multi_identity(
+    State(state): State<Arc<AppState>>,
+    ConfirmedAdministrator(session): ConfirmedAdministrator,
+    Path(client_id): Path<String>,
+    Json(body): Json<MultiIdentityChange>,
+) -> Result<impl IntoResponse, ApiError> {
+    let client = state
+        .store
+        .fetch_client(&client_id)
+        .await
+        .map_err(|e| internal!(e))?
+        .ok_or(ApiError::NotFound)?;
+    if client.described() {
+        return Err(ApiError::Conflict(
+            "an application that describes itself says this in its document".into(),
+        ));
+    }
+    let manage_uri = body.manage_uri.as_deref().filter(|u| !u.trim().is_empty());
+    match state
+        .store
+        .set_client_multi_identity(&client_id, body.multi_identity, manage_uri)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return Err(ApiError::NotFound),
+        Err(StoreError::InvalidClient(reason)) => return Err(ApiError::BadRequest(reason.into())),
+        Err(e) => return Err(internal!(e)),
+    }
+    log(
+        &state,
+        "application.multi_identity",
+        Some(session.account.id),
+        None,
+        Some(format!(
+            "{} {}",
+            if body.multi_identity { "on" } else { "off" },
+            client.name
+        )),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// -- Multi-identity services ---------------------------------------------------
+
+/// Which multi-identity services may see several identities of a person
+/// together (model.md §4, §7).
+#[derive(Debug, Serialize)]
+pub struct MultiIdentityView {
+    pub policy: MultiIdentityPolicy,
+    /// Whether the operator chose: until then the policy is `off`, and the
+    /// administration says how to choose.
+    pub chosen: bool,
+    /// Approved by the operator, by `client_id`.
+    pub approved: Vec<String>,
+    /// Refused by the operator, by `client_id`.
+    pub refused: Vec<String>,
+}
+
+/// `GET /admin/multi-identity`
+pub async fn multi_identity(
+    State(state): State<Arc<AppState>>,
+    Administrator(_): Administrator,
+) -> Result<impl IntoResponse, ApiError> {
+    let decisions = state
+        .store
+        .multi_identity_decisions()
+        .await
+        .map_err(|e| internal!(e))?;
+    let with = |decision: MultiIdentityDecision| {
+        decisions
+            .iter()
+            .filter(|(_, d)| *d == decision)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    Ok(Json(MultiIdentityView {
+        policy: state
+            .store
+            .multi_identity_policy()
+            .await
+            .map_err(|e| internal!(e))?,
+        chosen: state
+            .store
+            .multi_identity_policy_chosen()
+            .await
+            .map_err(|e| internal!(e))?,
+        approved: with(MultiIdentityDecision::Approved),
+        refused: with(MultiIdentityDecision::Refused),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MultiIdentityPolicyChange {
+    pub policy: MultiIdentityPolicy,
+}
+
+/// `PUT /admin/multi-identity`: off, approved services, or all.
+pub async fn set_multi_identity(
+    State(state): State<Arc<AppState>>,
+    ConfirmedAdministrator(session): ConfirmedAdministrator,
+    Json(body): Json<MultiIdentityPolicyChange>,
+) -> Result<impl IntoResponse, ApiError> {
+    state
+        .store
+        .set_multi_identity_policy(body.policy)
+        .await
+        .map_err(|e| internal!(e))?;
+    log(
+        &state,
+        "multi_identity.policy",
+        Some(session.account.id),
+        None,
+        Some(body.policy.as_str().to_owned()),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MultiIdentityDecisionChange {
+    /// The service's `client_id`.
+    pub client_id: String,
+    /// `approved`, `refused`, or `null` to forget the decision.
+    pub decision: Option<MultiIdentityDecision>,
+}
+
+/// `PUT /admin/multi-identity/decision`: approve or refuse a service.
+pub async fn set_multi_identity_decision(
+    State(state): State<Arc<AppState>>,
+    ConfirmedAdministrator(session): ConfirmedAdministrator,
+    Json(body): Json<MultiIdentityDecisionChange>,
+) -> Result<impl IntoResponse, ApiError> {
+    let client_id = body.client_id.trim();
+    if client_id.is_empty() || client_id.len() > 2048 {
+        return Err(ApiError::BadRequest("client_id is required".into()));
+    }
+    state
+        .store
+        .set_multi_identity_decision(client_id, body.decision)
+        .await
+        .map_err(|e| internal!(e))?;
+    log(
+        &state,
+        "multi_identity.decision",
+        Some(session.account.id),
+        None,
+        Some(format!(
+            "{} {client_id}",
+            body.decision.map_or("none", MultiIdentityDecision::as_str)
+        )),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)

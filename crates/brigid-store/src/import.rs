@@ -352,6 +352,7 @@ mod tests {
             account_id: user.id,
             name: "Work".into(),
             logo: "icon:ph:user".into(),
+            color: "amber".into(),
             description: None,
             attributes: brigid_identity::Attributes::new(),
             created_at: OffsetDateTime::now_utc(),

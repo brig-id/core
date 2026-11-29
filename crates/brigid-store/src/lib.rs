@@ -20,6 +20,7 @@ pub mod import;
 pub mod kept;
 pub mod model;
 pub mod nodes;
+pub mod projections;
 pub mod store;
 
 /// The key an [`EncryptedStore`] is opened with, so that what opens one needs no
@@ -28,9 +29,10 @@ pub mod store;
 pub use brigid_crypto::MasterKey;
 pub use error::{Error, Result};
 pub use model::{
-    AccountStanding, AccountSummary, AcmeSecret, AdminAction, AdminLogEntry, ApplicationType,
-    Client, ClientAuth, ClientDocument, ClientList, ClientPolicy, Credential, Decision, Grant,
-    Identity, Limit, Link, LinkKind, RecoveryStatus, SignupPolicy, StoredOidcKey, User,
+    AccountStanding, AccountSummary, AcmeSecret, AdminAction, AdminLogEntry, Appearance,
+    ApplicationType, Client, ClientAuth, ClientDocument, ClientList, ClientPolicy, Credential,
+    Decision, Grant, Identity, Limit, Link, LinkKind, MultiIdentityDecision, MultiIdentityPolicy,
+    ProjectedIdentity, Projection, RecoveryStatus, SignupPolicy, StoredOidcKey, User,
 };
 pub use store::{EncryptedStore, SessionInfo, fetch_user, fetch_user_by_username, store_user};
 

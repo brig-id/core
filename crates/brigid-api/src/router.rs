@@ -16,7 +16,10 @@ use tower_governor::{
 use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
 use crate::{
-    routes::{account, admin, auth, authorize, discovery, health, identities, recovery, token},
+    routes::{
+        account, admin, auth, authorize, discovery, health, identities, projections, recovery,
+        token,
+    },
     session,
     state::AppState,
 };
@@ -178,6 +181,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(admin::set_application_attributes),
         )
         .route(
+            "/admin/applications/{client_id}/multi-identity",
+            put(admin::set_application_multi_identity),
+        )
+        .route(
+            "/admin/multi-identity",
+            get(admin::multi_identity).put(admin::set_multi_identity),
+        )
+        .route(
+            "/admin/multi-identity/decision",
+            put(admin::set_multi_identity_decision),
+        )
+        .route(
             "/admin/described",
             get(admin::described).put(admin::set_described),
         )
@@ -210,6 +225,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/account/identities/{id}/applications/{client_id}/attributes/{name}",
             delete(identities::withdraw_attribute),
+        )
+        // What each multi-identity service sees (spec `model.md` §4–§5).
+        .route("/account/projections", get(projections::list))
+        .route(
+            "/account/projections/{client_id}",
+            delete(projections::withdraw),
+        )
+        .route(
+            "/account/projections/{client_id}/identities/{identity_id}",
+            put(projections::put_identity).delete(projections::remove_identity),
         )
         // The person's answer to an authorization request (spec `protocol.md` §6),
         // from this server's own page.

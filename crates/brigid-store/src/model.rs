@@ -38,6 +38,8 @@ pub struct Identity {
     pub account_id: Uuid,
     pub name: String,
     pub logo: String,
+    /// One of `brigid_identity::COLORS`.
+    pub color: String,
     pub description: Option<String>,
     /// What the identity can share. An absent attribute has no value.
     pub attributes: Attributes,
@@ -103,6 +105,12 @@ pub struct Client {
     /// document it publishes, protocol.md §6): what the document says besides
     /// the fields above. `None` for a client registered on the machine.
     pub document: Option<ClientDocument>,
+    /// Whether it is a multi-identity service (model.md §4): it asks to see
+    /// several identities of a person together. Whether it does is the
+    /// operator's decision ([`MultiIdentityPolicy`]).
+    pub multi_identity: bool,
+    /// The address of its own settings, shown next to it in the account.
+    pub manage_uri: Option<String>,
 }
 
 impl Client {
@@ -187,6 +195,127 @@ impl ClientPolicy {
             "listed" => Some(Self::Listed),
             _ => None,
         }
+    }
+}
+
+/// Which multi-identity services may receive a projection (model.md §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiIdentityPolicy {
+    /// None: every client is a normal one. The default, until the operator
+    /// chooses.
+    Off,
+    /// Only the services the operator approved.
+    Approved,
+    /// Any service, except those the operator refused.
+    All,
+}
+
+impl MultiIdentityPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Approved => "approved",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "approved" => Some(Self::Approved),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Whether a service with the operator's `decision` about it receives a
+    /// projection under this policy.
+    pub fn allows(self, decision: Option<MultiIdentityDecision>) -> bool {
+        match (self, decision) {
+            (Self::Off, _) | (_, Some(MultiIdentityDecision::Refused)) => false,
+            (Self::Approved, decision) => decision == Some(MultiIdentityDecision::Approved),
+            (Self::All, _) => true,
+        }
+    }
+}
+
+/// The operator's decision about one multi-identity service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiIdentityDecision {
+    Approved,
+    Refused,
+}
+
+impl MultiIdentityDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Refused => "refused",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "approved" => Some(Self::Approved),
+            "refused" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
+/// What one multi-identity service sees of an account (model.md §4): its
+/// identities there, each with the appearance it has for that service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Projection {
+    /// What its PSID is derived from (protocol.md §2). Never sent.
+    pub id: Uuid,
+    pub account_id: Uuid,
+    pub client_id: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub updated_at: i64,
+    /// In the order of the account's identities.
+    pub identities: Vec<ProjectedIdentity>,
+}
+
+/// One identity of a projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedIdentity {
+    pub identity_id: Uuid,
+    /// What the person changed for that service; empty when it looks as it
+    /// does in brig·id.
+    pub appearance: Appearance,
+    /// Unix seconds.
+    pub added_at: i64,
+}
+
+/// How an identity looks for one service, where it differs from the
+/// identity's own label. A field left out is the identity's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Appearance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl Appearance {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.logo.is_none() && self.color.is_none()
+    }
+
+    /// The name, logo and colour the service sees of `identity`.
+    pub fn of<'a>(&'a self, identity: &'a Identity) -> (&'a str, &'a str, &'a str) {
+        (
+            self.name.as_deref().unwrap_or(&identity.name),
+            self.logo.as_deref().unwrap_or(&identity.logo),
+            self.color.as_deref().unwrap_or(&identity.color),
+        )
     }
 }
 

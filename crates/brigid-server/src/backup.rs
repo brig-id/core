@@ -362,6 +362,7 @@ mod tests {
                         account_id: user.id,
                         name: format!("{persona} {n}"),
                         logo: "icon:ph:rocket-launch".to_owned(),
+                        color: "amber".to_owned(),
                         description: Some("only mine".to_owned()),
                         attributes: Attributes::from([(
                             Attribute::Email,
