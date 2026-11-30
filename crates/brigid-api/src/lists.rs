@@ -14,8 +14,8 @@ use url::Url;
 
 use crate::state::AppState;
 
-/// Where the project publishes the lists (brig-id/lists).
-pub const DEFAULT_URL: &str = "https://brig-id.github.io/lists/multi-identity.jws";
+/// Where the project publishes the lists (brig-id/waymarks).
+pub const DEFAULT_URL: &str = "https://brig-id.github.io/waymarks/multi-identity.jws";
 
 /// The keys the project signs the lists with, by `kid`: the public half,
 /// `x` of an Ed25519 JWK. A new key comes with a release, before any list
