@@ -39,7 +39,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] 
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The certificate's notAfter, to renew in time.
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 serde.workspace = true
 serde_json.workspace = true
