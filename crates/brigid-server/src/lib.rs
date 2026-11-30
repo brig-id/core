@@ -145,16 +145,7 @@ pub enum Command {
     /// `--approve`) or `all` (any, except those refused). Until it is
     /// chosen, a server treats it as `off`. Without a value, prints the
     /// current one. An administrator sets the same from the interface.
-    MultiIdentity {
-        /// `off`, `approved` or `all`.
-        policy: Option<String>,
-        /// Approve a service by its `client_id`.
-        #[arg(long, value_name = "CLIENT_ID")]
-        approve: Vec<String>,
-        /// Refuse a service by its `client_id`.
-        #[arg(long, value_name = "CLIENT_ID")]
-        refuse: Vec<String>,
-    },
+    MultiIdentity(MultiIdentityArgs),
 
     /// Set what one account, or one address, can create on this server.
     /// Without arguments, prints each limit as
@@ -852,16 +843,38 @@ async fn signup_command(
     println!("{}", current.as_str());
 }
 
+/// What `multi-identity` is given.
+#[derive(clap::Args)]
+pub struct MultiIdentityArgs {
+    /// `off`, `approved` or `all`.
+    pub policy: Option<String>,
+    /// Approve a service by its `client_id`.
+    #[arg(long, value_name = "CLIENT_ID")]
+    pub approve: Vec<String>,
+    /// Refuse a service by its `client_id`.
+    #[arg(long, value_name = "CLIENT_ID")]
+    pub refuse: Vec<String>,
+    /// How to follow the project's lists of these services:
+    /// `automatic` (wherever you decided nothing), `suggestions` (shown
+    /// to the administrator) or `ignored` (the default).
+    #[arg(long, value_name = "MODE")]
+    pub lists: Option<String>,
+    /// Where to read the lists, instead of the project's address
+    /// (`default` goes back to it).
+    #[arg(long, value_name = "URL")]
+    pub lists_url: Option<String>,
+}
+
 /// Handles `multi-identity [policy] [--approve ID]... [--refuse ID]...`.
 async fn multi_identity_command(
     edition: &Edition,
     nodes: Nodes,
     db: &config::Database,
-    policy: Option<&str>,
-    approve: &[String],
-    refuse: &[String],
+    args: &MultiIdentityArgs,
 ) {
-    use brigid_store::{MultiIdentityDecision, MultiIdentityPolicy};
+    let (policy, approve, refuse) = (args.policy.as_deref(), &args.approve, &args.refuse);
+    let (lists, lists_url) = (args.lists.as_deref(), args.lists_url.as_deref());
+    use brigid_store::{MultiIdentityDecision, MultiIdentityLists, MultiIdentityPolicy};
     let store = open_store(nodes, db, load_master_key(edition)).await;
     let log = |action: &str, detail: String| brigid_store::AdminAction {
         action: action.into(),
@@ -899,6 +912,35 @@ async fn multi_identity_command(
                 .expect("failed to log the change");
         }
     }
+    if let Some(url) = lists_url {
+        let url = Some(url).filter(|u| *u != "default");
+        store
+            .set_multi_identity_lists_url(url)
+            .await
+            .unwrap_or_else(|e| fail(&e.to_string()));
+        store
+            .log_admin_action(&log(
+                "multi_identity.lists_url",
+                url.unwrap_or(brigid_api::lists::DEFAULT_URL).to_owned(),
+            ))
+            .await
+            .expect("failed to log the change");
+    }
+    if let Some(value) = lists {
+        let mode = MultiIdentityLists::parse(value).unwrap_or_else(|| {
+            fail(&format!(
+                "{value} is not automatic, suggestions or ignored."
+            ))
+        });
+        store
+            .set_multi_identity_lists(mode)
+            .await
+            .expect("failed to set how the lists are followed");
+        store
+            .log_admin_action(&log("multi_identity.lists", mode.as_str().to_owned()))
+            .await
+            .expect("failed to log the change");
+    }
     let current = store
         .multi_identity_policy()
         .await
@@ -912,6 +954,24 @@ async fn multi_identity_command(
     } else {
         println!("{} (not chosen yet)", current.as_str());
     }
+    let mode = store
+        .multi_identity_lists()
+        .await
+        .expect("failed to read how the lists are followed");
+    let held = store
+        .held_multi_identity_list()
+        .await
+        .expect("failed to read the lists held");
+    println!(
+        "lists: {}{}",
+        mode.as_str(),
+        held.map_or(String::new(), |l| format!(
+            " (version {} held: {} allowed, {} blocked)",
+            l.version,
+            l.allow.len(),
+            l.block.len()
+        ))
+    );
 }
 
 /// Handles `limits [set <name> <value>]`. One limit per line on standard
@@ -1447,14 +1507,9 @@ async fn run_as(
         signup_command(edition, nodes, &db, policy.as_deref()).await;
         return;
     }
-    if let Some(Command::MultiIdentity {
-        policy,
-        approve,
-        refuse,
-    }) = &cli.command
-    {
+    if let Some(Command::MultiIdentity(args)) = &cli.command {
         let db = load_database(cli.config.as_deref());
-        multi_identity_command(edition, nodes, &db, policy.as_deref(), approve, refuse).await;
+        multi_identity_command(edition, nodes, &db, args).await;
         return;
     }
     if let Some(Command::Admin {
@@ -1587,6 +1642,18 @@ async fn run_as(
         nodes::keep_reading_keys(state.clone());
     }
     announce_administration(edition, nodes, &state).await;
+    // The project's lists of multi-identity services, when the operator
+    // follows them: read now, then every six hours. Each node reads them;
+    // the store keeps only a newer version.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                brigid_api::lists::refresh_and_log(&state).await;
+                tokio::time::sleep(brigid_api::lists::REFRESH).await;
+            }
+        });
+    }
     let stopping = state.clone();
     // The certificate obtained with ACME is kept in the database.
     let acme_store = state.store.clone();

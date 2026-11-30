@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::{
     error::{Error, Result},
     model::{
-        Appearance, MultiIdentityDecision, MultiIdentityPolicy, ProjectedIdentity, Projection,
+        Appearance, HeldList, MultiIdentityDecision, MultiIdentityLists, MultiIdentityPolicy,
+        ProjectedIdentity, Projection,
     },
     store::{EncryptedStore, dec_json, enc_json, now_unix, user_key},
 };
@@ -140,13 +141,121 @@ impl EncryptedStore {
     }
 
     /// Whether the service `client_id`, which says it is a multi-identity
-    /// one, receives a projection on this server.
+    /// one, receives a projection on this server: the operator's decision
+    /// about it, or else, when the server follows the project's lists
+    /// automatically, what they say.
     pub async fn allows_projection(&self, client_id: &str) -> Result<bool> {
         let policy = self.multi_identity_policy().await?;
         if policy == MultiIdentityPolicy::Off {
             return Ok(false);
         }
-        Ok(policy.allows(self.multi_identity_decision(client_id).await?))
+        let mut decision = self.multi_identity_decision(client_id).await?;
+        if decision.is_none() && self.multi_identity_lists().await? == MultiIdentityLists::Automatic
+        {
+            decision = self
+                .held_multi_identity_list()
+                .await?
+                .and_then(|list| list.decision(client_id));
+        }
+        Ok(policy.allows(decision))
+    }
+
+    async fn setting(&self, name: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT value FROM settings WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn set_setting(&self, name: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(value) => {
+                sqlx::query(
+                    "INSERT INTO settings (name, value) VALUES ($1, $2) \
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                )
+                .bind(name)
+                .bind(value)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query("DELETE FROM settings WHERE name = $1")
+                    .bind(name)
+                    .execute(&self.pool)
+                    .await?
+            }
+        };
+        Ok(())
+    }
+
+    /// How the server follows the project's lists: `ignored` until the
+    /// operator chooses.
+    pub async fn multi_identity_lists(&self) -> Result<MultiIdentityLists> {
+        Ok(self
+            .setting("multi_identity_lists")
+            .await?
+            .as_deref()
+            .and_then(MultiIdentityLists::parse)
+            .unwrap_or(MultiIdentityLists::Ignored))
+    }
+
+    pub async fn set_multi_identity_lists(&self, mode: MultiIdentityLists) -> Result<()> {
+        self.set_setting("multi_identity_lists", Some(mode.as_str()))
+            .await
+    }
+
+    /// The address the lists are read from, when the operator set one.
+    pub async fn multi_identity_lists_url(&self) -> Result<Option<String>> {
+        self.setting("multi_identity_lists_url").await
+    }
+
+    /// Read the lists from `url`, or from the project's address with `None`.
+    pub async fn set_multi_identity_lists_url(&self, url: Option<&str>) -> Result<()> {
+        if let Some(url) = url {
+            let parsed = url::Url::parse(url)
+                .map_err(|_| Error::InvalidClient("the lists' address must be a URL"))?;
+            if parsed.scheme() != "https" {
+                return Err(Error::InvalidClient("the lists' address must use https"));
+            }
+        }
+        self.set_setting("multi_identity_lists_url", url).await
+    }
+
+    /// The last valid copy of the lists, if one was ever read.
+    pub async fn held_multi_identity_list(&self) -> Result<Option<HeldList>> {
+        self.setting("multi_identity_list")
+            .await?
+            .map(|json| serde_json::from_str(&json).map_err(|_| Error::InvalidBlob))
+            .transpose()
+    }
+
+    /// Keep `list` if its version is above the one held. Returns whether it
+    /// was kept: an older file, or the same one again, changes nothing.
+    pub async fn offer_multi_identity_list(&self, list: &HeldList) -> Result<bool> {
+        let json = serde_json::to_string(list).map_err(|_| Error::InvalidBlob)?;
+        let mut tx = self.begin_write().await?;
+        let held: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE name = 'multi_identity_list'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let held_version = held
+            .and_then(|json| serde_json::from_str::<HeldList>(&json).ok())
+            .map(|list| list.version);
+        if held_version.is_some_and(|version| version >= list.version) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO settings (name, value) VALUES ('multi_identity_list', $1) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+        )
+        .bind(json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// The projection of `account_id` for `client_id`, if the person made one.

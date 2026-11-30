@@ -5,6 +5,7 @@
 pub mod address;
 pub mod described;
 pub mod error;
+pub mod lists;
 pub mod router;
 pub mod session;
 pub mod shared;

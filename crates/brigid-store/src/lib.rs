@@ -31,8 +31,9 @@ pub use error::{Error, Result};
 pub use model::{
     AccountStanding, AccountSummary, AcmeSecret, AdminAction, AdminLogEntry, Appearance,
     ApplicationType, Client, ClientAuth, ClientDocument, ClientList, ClientPolicy, Credential,
-    Decision, Grant, Identity, Limit, Link, LinkKind, MultiIdentityDecision, MultiIdentityPolicy,
-    ProjectedIdentity, Projection, RecoveryStatus, SignupPolicy, StoredOidcKey, User,
+    Decision, Grant, HeldList, Identity, Limit, Link, LinkKind, ListEntry, MultiIdentityDecision,
+    MultiIdentityLists, MultiIdentityPolicy, ProjectedIdentity, Projection, RecoveryStatus,
+    SignupPolicy, StoredOidcKey, User,
 };
 pub use store::{EncryptedStore, SessionInfo, fetch_user, fetch_user_by_username, store_user};
 
