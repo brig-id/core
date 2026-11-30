@@ -309,6 +309,18 @@ pub enum ClientCommand {
         #[command(flatten)]
         asks: Asks,
     },
+    /// Say whether a registered site is a multi-identity service, which
+    /// may see several identities of a person together when the server's
+    /// `multi-identity` setting allows it, and where its own settings are.
+    MultiIdentity {
+        /// The `client_id` printed by `add` and `list`.
+        client_id: String,
+        /// `on` or `off`.
+        state: String,
+        /// The address of the site's own settings, shown in the account.
+        #[arg(long, value_name = "URL")]
+        manage_uri: Option<String>,
+    },
     /// List the registered sites: identifier, kind, name, redirect URIs and
     /// what each may ask for, separated by tabs.
     List,
@@ -1083,6 +1095,30 @@ async fn client_command(
                     describe_attributes(&attributes)
                 );
             }
+        }
+        ClientCommand::MultiIdentity {
+            client_id,
+            state,
+            manage_uri,
+        } => {
+            let on = match state.as_str() {
+                "on" => true,
+                "off" => false,
+                other => fail(&format!("{other} is not on or off.")),
+            };
+            let existed = store
+                .set_client_multi_identity(&client_id, on, manage_uri.as_deref())
+                .await
+                .unwrap_or_else(|e| fail(&e.to_string()));
+            if !existed {
+                fail(&format!(
+                    "No registered site is {client_id}: a site that describes itself says this in its document."
+                ));
+            }
+            eprintln!(
+                "✓ {client_id} is {} multi-identity service.",
+                if on { "a" } else { "not a" }
+            );
         }
         ClientCommand::List => {
             let clients = store.list_clients().await.expect("failed to list clients");
