@@ -250,6 +250,10 @@ pub struct AppState {
     /// What reads the documents of clients that describe themselves, and
     /// what was read of them lately (protocol.md §6).
     pub described: Arc<crate::described::Described>,
+    /// Reads the project's lists of multi-identity services.
+    pub lists_fetcher: Arc<dyn crate::described::Fetch>,
+    /// The keys the lists are signed with, by `kid` (`crate::lists::KEYS`).
+    pub list_keys: Vec<(String, String)>,
     /// Whether this process is one node of several on one database: it is
     /// then ready only on a schema made for it, which it never changes
     /// itself ([`brigid_store::nodes`]).
@@ -333,6 +337,11 @@ impl AppState {
             // `X-Forwarded-For` opts in (`security.trust_forwarded_for`).
             trust_forwarded_for: false,
             described: Arc::new(crate::described::Described::new(default_fetcher())),
+            lists_fetcher: lists_fetcher(),
+            list_keys: crate::lists::KEYS
+                .iter()
+                .map(|(kid, x)| ((*kid).to_owned(), (*x).to_owned()))
+                .collect(),
             several_nodes: false,
             stopping: AtomicBool::new(false),
         }
@@ -380,6 +389,18 @@ impl AppState {
     #[must_use]
     pub fn with_shared(mut self, shared: Arc<dyn Shared>) -> Self {
         self.shared = shared;
+        self
+    }
+
+    /// Reads the lists with `fetcher` and checks them with `keys` (tests).
+    #[must_use]
+    pub fn with_lists(
+        mut self,
+        fetcher: Arc<dyn crate::described::Fetch>,
+        keys: Vec<(String, String)>,
+    ) -> Self {
+        self.lists_fetcher = fetcher;
+        self.list_keys = keys;
         self
     }
 
@@ -677,6 +698,15 @@ fn read<T: DeserializeOwned>(kind: Kind, bytes: &[u8]) -> Option<T> {
             |e| tracing::warn!(kind = kind.name(), error = %e, "a kept value could not be read"),
         )
         .ok()
+}
+
+/// Reads the project's lists over HTTPS, with the rules of client documents
+/// and a larger size; like [`default_fetcher`] when TLS cannot start.
+fn lists_fetcher() -> Arc<dyn crate::described::Fetch> {
+    match crate::described::HttpFetcher::new() {
+        Ok(fetcher) => Arc::new(fetcher.reading_up_to(crate::lists::MAX_BYTES)),
+        Err(_) => default_fetcher(),
+    }
 }
 
 /// Reads documents over HTTPS; if the TLS backend cannot start, a fetcher

@@ -401,6 +401,8 @@ pub trait Fetch: Send + Sync {
 /// Reads documents over HTTPS with the rules of this module.
 pub struct HttpFetcher {
     client: reqwest::Client,
+    /// The most it reads of one document.
+    max_bytes: usize,
 }
 
 impl HttpFetcher {
@@ -417,7 +419,18 @@ impl HttpFetcher {
             .user_agent(concat!("brig-id/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            max_bytes: MAX_DOCUMENT_BYTES,
+        })
+    }
+
+    /// The same rules, for documents up to `max_bytes` (the project's
+    /// lists are larger than a client's document).
+    #[must_use]
+    pub fn reading_up_to(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 }
 
@@ -439,11 +452,12 @@ impl Fetch for HttpFetcher {
             if response.status() != reqwest::StatusCode::OK {
                 return Err(format!("{url} answered {}", response.status()));
             }
+            let max = self.max_bytes;
             if response
                 .content_length()
-                .is_some_and(|length| length > MAX_DOCUMENT_BYTES as u64)
+                .is_some_and(|length| length > max as u64)
             {
-                return Err(format!("{url} is larger than {MAX_DOCUMENT_BYTES} bytes"));
+                return Err(format!("{url} is larger than {max} bytes"));
             }
             let max_age = response
                 .headers()
@@ -457,8 +471,8 @@ impl Fetch for HttpFetcher {
                 .map_err(|e| format!("cannot read {url}: {e}"))?
             {
                 body.extend_from_slice(&chunk);
-                if body.len() > MAX_DOCUMENT_BYTES {
-                    return Err(format!("{url} is larger than {MAX_DOCUMENT_BYTES} bytes"));
+                if body.len() > max {
+                    return Err(format!("{url} is larger than {max} bytes"));
                 }
             }
             Ok(Fetched { body, max_age })

@@ -240,6 +240,74 @@ impl MultiIdentityPolicy {
     }
 }
 
+/// How a server follows the project's lists of multi-identity services
+/// (security-model.md §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiIdentityLists {
+    /// Reads nothing. The default, until the operator chooses.
+    Ignored,
+    /// Shows the lists to the administrator, who decides service by service.
+    Suggestions,
+    /// Follows them wherever the operator decided nothing.
+    Automatic,
+}
+
+impl MultiIdentityLists {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignored => "ignored",
+            Self::Suggestions => "suggestions",
+            Self::Automatic => "automatic",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ignored" => Some(Self::Ignored),
+            "suggestions" => Some(Self::Suggestions),
+            "automatic" => Some(Self::Automatic),
+            _ => None,
+        }
+    }
+}
+
+/// One service on a list of the project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListEntry {
+    pub client_id: String,
+    pub name: String,
+    /// The criterion it meets, or why it is blocked, with its evidence.
+    pub reason: String,
+    pub contact: String,
+    /// `YYYY-MM-DD`.
+    pub since: String,
+}
+
+/// The last valid copy of the project's lists this server holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldList {
+    /// Only grows: an older file is refused.
+    pub version: u64,
+    /// When the project signed it (Unix seconds).
+    pub issued_at: i64,
+    pub allow: Vec<ListEntry>,
+    pub block: Vec<ListEntry>,
+}
+
+impl HeldList {
+    /// What the lists say about `client_id`, if anything.
+    pub fn decision(&self, client_id: &str) -> Option<MultiIdentityDecision> {
+        if self.block.iter().any(|e| e.client_id == client_id) {
+            Some(MultiIdentityDecision::Refused)
+        } else if self.allow.iter().any(|e| e.client_id == client_id) {
+            Some(MultiIdentityDecision::Approved)
+        } else {
+            None
+        }
+    }
+}
+
 /// The operator's decision about one multi-identity service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

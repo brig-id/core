@@ -4899,7 +4899,9 @@ async fn no_administration_response_holds_anything_of_an_identity() {
     let said = said
         .to_lowercase()
         .replace("identities_per_account", "")
-        .replace("multi_identity", "");
+        .replace("multi_identity", "")
+        // The address of the project's lists names the file.
+        .replace("multi-identity.jws", "");
     for theirs in [
         "zanzibar",
         "nightshift",
@@ -5594,6 +5596,13 @@ impl Documents {
 
     fn reads(&self) -> usize {
         self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn publish_raw(&self, url: &str, body: &str) {
+        self.documents
+            .lock()
+            .unwrap()
+            .insert(url.to_owned(), body.as_bytes().to_vec());
     }
 }
 
@@ -7136,5 +7145,172 @@ async fn a_projection_is_changed_and_withdrawn_from_the_account_one_service_at_a
     assert_eq!(
         query_of(j["redirect_to"].as_str().unwrap())["error"],
         "interaction_required"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The project's lists of multi-identity services (security-model.md §8)
+// ---------------------------------------------------------------------------
+
+/// The lists, signed with `key` as `kid`.
+fn signed_lists(
+    key: &ed25519_dalek::SigningKey,
+    kid: &str,
+    version: u64,
+    allow: &[&str],
+    block: &[&str],
+) -> String {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    use ed25519_dalek::Signer;
+    let entry = |client_id: &&str| {
+        serde_json::json!({
+            "client_id": client_id, "name": "A service", "reason": "criteria 1-4",
+            "contact": "a@service.example", "since": "2026-12-01"
+        })
+    };
+    let b64 = |v: serde_json::Value| Base64UrlUnpadded::encode_string(v.to_string().as_bytes());
+    let header = b64(serde_json::json!({ "alg": "EdDSA", "typ": "brigid-list+jws", "kid": kid }));
+    let payload = b64(serde_json::json!({
+        "list": "multi-identity", "version": version, "issued_at": 1_796_000_000,
+        "allow": allow.iter().map(entry).collect::<Vec<_>>(),
+        "block": block.iter().map(entry).collect::<Vec<_>>(),
+    }));
+    let signature = key.sign(format!("{header}.{payload}").as_bytes());
+    format!(
+        "{header}.{payload}.{}",
+        Base64UrlUnpadded::encode_string(&signature.to_bytes())
+    )
+}
+
+#[tokio::test]
+async fn the_lists_are_followed_only_as_the_operator_says_and_never_go_back() {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    use brigid_api::lists::{DEFAULT_URL, Refreshed, refresh};
+    use brigid_store::{MultiIdentityDecision, MultiIdentityLists, MultiIdentityPolicy};
+
+    const CHAT: &str = "https://chat.example/client.json";
+    const SPY: &str = "https://spy.example/client.json";
+    const OTHER: &str = "https://other.example/client.json";
+    let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let x = Base64UrlUnpadded::encode_string(key.verifying_key().as_bytes());
+    let documents = Documents::new();
+    let state = fresh_app_state().await.with_lists(
+        Arc::clone(&documents) as Arc<dyn brigid_api::described::Fetch>,
+        vec![("test-1".to_owned(), x)],
+    );
+    let store = &state.store;
+    store
+        .set_multi_identity_policy(MultiIdentityPolicy::Approved)
+        .await
+        .unwrap();
+    documents.publish_raw(
+        DEFAULT_URL,
+        &signed_lists(&key, "test-1", 2, &[CHAT], &[SPY]),
+    );
+
+    // Ignored, the default: nothing is read, nothing is allowed.
+    assert_eq!(refresh(&state).await.unwrap(), Refreshed::Ignored);
+    assert_eq!(documents.reads(), 0);
+    assert!(!store.allows_projection(CHAT).await.unwrap());
+
+    // Suggestions: read and held, applied to nobody.
+    store
+        .set_multi_identity_lists(MultiIdentityLists::Suggestions)
+        .await
+        .unwrap();
+    assert_eq!(refresh(&state).await.unwrap(), Refreshed::Kept(2));
+    assert_eq!(
+        store
+            .held_multi_identity_list()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        2
+    );
+    assert!(!store.allows_projection(CHAT).await.unwrap());
+
+    // Automatic: the allow list approves, the block list refuses, and the
+    // operator's own decision wins both ways.
+    store
+        .set_multi_identity_lists(MultiIdentityLists::Automatic)
+        .await
+        .unwrap();
+    assert!(store.allows_projection(CHAT).await.unwrap());
+    assert!(!store.allows_projection(OTHER).await.unwrap());
+    store
+        .set_multi_identity_policy(MultiIdentityPolicy::All)
+        .await
+        .unwrap();
+    assert!(
+        !store.allows_projection(SPY).await.unwrap(),
+        "blocked even under all"
+    );
+    assert!(store.allows_projection(OTHER).await.unwrap());
+    store
+        .set_multi_identity_decision(SPY, Some(MultiIdentityDecision::Approved))
+        .await
+        .unwrap();
+    store
+        .set_multi_identity_decision(CHAT, Some(MultiIdentityDecision::Refused))
+        .await
+        .unwrap();
+    assert!(store.allows_projection(SPY).await.unwrap());
+    assert!(!store.allows_projection(CHAT).await.unwrap());
+    store.set_multi_identity_decision(SPY, None).await.unwrap();
+    store.set_multi_identity_decision(CHAT, None).await.unwrap();
+
+    // An older or equal version changes nothing: a block cannot be undone
+    // by serving an old file again.
+    documents.publish_raw(
+        DEFAULT_URL,
+        &signed_lists(&key, "test-1", 1, &[CHAT, SPY], &[]),
+    );
+    assert_eq!(refresh(&state).await.unwrap(), Refreshed::Unchanged(1));
+    assert!(!store.allows_projection(SPY).await.unwrap());
+
+    // A file that does not verify is refused; the copy held stays.
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
+    documents.publish_raw(
+        DEFAULT_URL,
+        &signed_lists(&stranger, "test-1", 9, &[SPY], &[]),
+    );
+    assert!(refresh(&state).await.is_err());
+    assert_eq!(
+        store
+            .held_multi_identity_list()
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        2
+    );
+
+    // A newer one: a service that leaves the block list leaves with it.
+    documents.publish_raw(DEFAULT_URL, &signed_lists(&key, "test-1", 3, &[CHAT], &[]));
+    assert_eq!(refresh(&state).await.unwrap(), Refreshed::Kept(3));
+    assert!(store.allows_projection(SPY).await.unwrap());
+
+    // The lists cannot be read: the copy held stays, and still applies.
+    documents.documents.lock().unwrap().clear();
+    assert!(refresh(&state).await.is_err());
+    assert!(store.allows_projection(CHAT).await.unwrap());
+
+    // Another address, set by the operator.
+    store
+        .set_multi_identity_lists_url(Some("https://lists.example/mine.jws"))
+        .await
+        .unwrap();
+    documents.publish_raw(
+        "https://lists.example/mine.jws",
+        &signed_lists(&key, "test-1", 4, &[], &[CHAT]),
+    );
+    assert_eq!(refresh(&state).await.unwrap(), Refreshed::Kept(4));
+    assert!(!store.allows_projection(CHAT).await.unwrap());
+    assert!(
+        store
+            .set_multi_identity_lists_url(Some("http://lists.example/x"))
+            .await
+            .is_err()
     );
 }

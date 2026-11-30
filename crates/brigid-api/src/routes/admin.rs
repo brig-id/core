@@ -28,8 +28,8 @@ use axum::{
 };
 use brigid_identity::{Attribute, Need};
 use brigid_store::{
-    AdminAction, Client, ClientList, ClientPolicy, Error as StoreError, Limit, Link, LinkKind,
-    MultiIdentityDecision, MultiIdentityPolicy, SignupPolicy,
+    AdminAction, Client, ClientList, ClientPolicy, Error as StoreError, HeldList, Limit, Link,
+    LinkKind, MultiIdentityDecision, MultiIdentityLists, MultiIdentityPolicy, SignupPolicy,
 };
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
@@ -591,6 +591,14 @@ pub struct MultiIdentityView {
     pub approved: Vec<String>,
     /// Refused by the operator, by `client_id`.
     pub refused: Vec<String>,
+    /// How the server follows the project's lists.
+    pub lists: MultiIdentityLists,
+    /// The address they are read from.
+    pub lists_url: String,
+    /// The last valid copy held, if one was ever read: its version, when it
+    /// was signed, and the services on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldList>,
 }
 
 /// `GET /admin/multi-identity`
@@ -623,33 +631,94 @@ pub async fn multi_identity(
             .map_err(|e| internal!(e))?,
         approved: with(MultiIdentityDecision::Approved),
         refused: with(MultiIdentityDecision::Refused),
+        lists: state
+            .store
+            .multi_identity_lists()
+            .await
+            .map_err(|e| internal!(e))?,
+        lists_url: state
+            .store
+            .multi_identity_lists_url()
+            .await
+            .map_err(|e| internal!(e))?
+            .unwrap_or_else(|| crate::lists::DEFAULT_URL.to_owned()),
+        held: state
+            .store
+            .held_multi_identity_list()
+            .await
+            .map_err(|e| internal!(e))?,
     }))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MultiIdentityPolicyChange {
-    pub policy: MultiIdentityPolicy,
+    pub policy: Option<MultiIdentityPolicy>,
+    /// How to follow the project's lists.
+    pub lists: Option<MultiIdentityLists>,
+    /// Where to read them; an empty value goes back to the project's
+    /// address.
+    pub lists_url: Option<String>,
 }
 
-/// `PUT /admin/multi-identity`: off, approved services, or all.
+/// `PUT /admin/multi-identity`: the policy (off, approved services, or
+/// all), how the project's lists are followed, where they are read. A
+/// change of the lists is read at once.
 pub async fn set_multi_identity(
     State(state): State<Arc<AppState>>,
     ConfirmedAdministrator(session): ConfirmedAdministrator,
     Json(body): Json<MultiIdentityPolicyChange>,
 ) -> Result<impl IntoResponse, ApiError> {
-    state
-        .store
-        .set_multi_identity_policy(body.policy)
-        .await
-        .map_err(|e| internal!(e))?;
-    log(
-        &state,
-        "multi_identity.policy",
-        Some(session.account.id),
-        None,
-        Some(body.policy.as_str().to_owned()),
-    )
-    .await;
+    if let Some(policy) = body.policy {
+        state
+            .store
+            .set_multi_identity_policy(policy)
+            .await
+            .map_err(|e| internal!(e))?;
+        log(
+            &state,
+            "multi_identity.policy",
+            Some(session.account.id),
+            None,
+            Some(policy.as_str().to_owned()),
+        )
+        .await;
+    }
+    if let Some(url) = &body.lists_url {
+        let url = Some(url.trim()).filter(|u| !u.is_empty());
+        match state.store.set_multi_identity_lists_url(url).await {
+            Ok(()) => {}
+            Err(StoreError::InvalidClient(reason)) => {
+                return Err(ApiError::BadRequest(reason.into()));
+            }
+            Err(e) => return Err(internal!(e)),
+        }
+        log(
+            &state,
+            "multi_identity.lists_url",
+            Some(session.account.id),
+            None,
+            Some(url.unwrap_or(crate::lists::DEFAULT_URL).to_owned()),
+        )
+        .await;
+    }
+    if let Some(lists) = body.lists {
+        state
+            .store
+            .set_multi_identity_lists(lists)
+            .await
+            .map_err(|e| internal!(e))?;
+        log(
+            &state,
+            "multi_identity.lists",
+            Some(session.account.id),
+            None,
+            Some(lists.as_str().to_owned()),
+        )
+        .await;
+    }
+    if body.lists.is_some() || body.lists_url.is_some() {
+        crate::lists::refresh_and_log(&state).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
