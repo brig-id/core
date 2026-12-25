@@ -93,7 +93,14 @@ impl ResolvesServerCert for Certificates {
 /// browser that can use a passkey speaks it), HTTP/2 and HTTP/1.1, and the
 /// ACME protocol for validations.
 pub fn server_config(certificates: Arc<Certificates>) -> ServerConfig {
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    // The provider installed at start (aws-lc-rs); the same one where nothing
+    // installed it, as in a test that only builds this configuration.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs has the cipher suites of TLS 1.3")
         .with_no_client_auth()
         .with_cert_resolver(certificates);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
