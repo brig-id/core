@@ -382,7 +382,7 @@ async fn verify_assertion(
         verify(&set)
     } else if let Some(uri) = &document.jwks_uri {
         let cached = state.described.key_set(uri, false).await;
-        match cached.as_ref().ok().and_then(&verify) {
+        match cached.as_ref().ok().and_then(verify) {
             Some(claims) => Some(claims),
             // A key the set does not have may be one the client just
             // added: read the set again (at most once a minute).
