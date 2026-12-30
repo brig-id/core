@@ -203,6 +203,10 @@ pub struct RequestView {
     pub identities: Vec<IdentityView>,
     /// The identity last presented to this relying party.
     pub chosen: Option<Uuid>,
+    /// The identities this relying party already met, the latest first: the
+    /// page offers to continue with one of them in one gesture. Empty for a
+    /// multi-identity service, which has `projection`.
+    pub known: Vec<KnownView>,
     /// The attributes the relying party asks for. Empty when it asks for
     /// the identifier only.
     pub asked: Vec<AskedView>,
@@ -218,6 +222,18 @@ pub struct RequestView {
     /// For a multi-identity service: the identities the person showed it
     /// together the last time, in the order of the account's identities.
     pub projection: Vec<Uuid>,
+}
+
+/// An identity the relying party already met.
+#[derive(Debug, Serialize)]
+pub struct KnownView {
+    pub identity_id: Uuid,
+    /// Unix seconds.
+    pub last_used_at: i64,
+    /// Whether everything asked for is already settled for it: the person
+    /// can continue `as_before`. Otherwise something is asked that was not,
+    /// or a value changed since: they must see it first.
+    pub settled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -294,6 +310,7 @@ pub async fn request(
         needs_recovery_code: false,
         identities: Vec::new(),
         chosen: None,
+        known: Vec::new(),
         asked: pending
             .asked
             .iter()
@@ -315,16 +332,25 @@ pub async fn request(
             .fetch_identities(session.account.id)
             .await
             .map_err(|e| internal!(e))?;
-        if !pending.asked.is_empty() {
-            let grants = state
-                .store
-                .grants_for_client(session.account.id, &pending.client_id)
-                .await
-                .map_err(|e| internal!(e))?;
-            for grant in &grants {
-                let Some(identity) = identities.iter().find(|i| i.id == grant.identity_id) else {
-                    continue;
-                };
+        let grants = state
+            .store
+            .grants_for_client(session.account.id, &pending.client_id)
+            .await
+            .map_err(|e| internal!(e))?;
+        for grant in &grants {
+            let Some(identity) = identities.iter().find(|i| i.id == grant.identity_id) else {
+                continue;
+            };
+            if !multi_identity {
+                view.known.push(KnownView {
+                    identity_id: identity.id,
+                    last_used_at: grant.last_used_at,
+                    settled: standing(&pending.asked, identity, Some(grant))
+                        .undecided
+                        .is_empty(),
+                });
+            }
+            if !pending.asked.is_empty() {
                 let decided: BTreeMap<Attribute, bool> = pending
                     .asked
                     .keys()
@@ -342,6 +368,8 @@ pub async fn request(
                 view.decisions.insert(identity.id, decided);
             }
         }
+        view.known
+            .sort_by_key(|known| std::cmp::Reverse(known.last_used_at));
         view.identities = identities.into_iter().map(IdentityView::from).collect();
         view.chosen = state
             .store
@@ -384,6 +412,11 @@ pub struct ApproveRequest {
     /// share, by claim name. The others asked for are refused.
     #[serde(default)]
     pub attributes: Vec<String>,
+    /// Continue as the last time: with `identity_id` alone, share what was
+    /// accepted before and decide nothing new. A conflict (409) when
+    /// something asked for is not settled: the page then shows it.
+    #[serde(default)]
+    pub as_before: bool,
     /// For a multi-identity service: each identity shown together, with
     /// what the person accepts for it.
     #[serde(default)]
@@ -410,6 +443,11 @@ pub struct Answer {
 /// Refusing an optional attribute continues without it. Refusing a required
 /// one is a conflict (409): the request stays, for another answer or for
 /// `deny`.
+///
+/// With `as_before`, the person continues with an identity the relying party
+/// already met, without seeing again what it gives: only what they accepted,
+/// with the values they accepted, is sent. The server checks it, not the
+/// page: a value that changed a moment ago in another tab is not sent.
 pub async fn approve(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -424,6 +462,12 @@ pub async fn approve(
         return Err(ApiError::Unauthorized);
     }
     let account_id = session.account.id;
+    let as_before = body.as_before;
+    if as_before && (!body.attributes.is_empty() || !body.identities.is_empty()) {
+        return Err(ApiError::BadRequest(
+            "as_before is given with identity_id alone".into(),
+        ));
+    }
     let entries = match (body.identity_id, body.identities.is_empty()) {
         (Some(identity_id), true) => vec![ApproveEntry {
             identity_id,
@@ -447,6 +491,11 @@ pub async fn approve(
             "this application is shown one identity".into(),
         ));
     }
+    if multi_identity && as_before {
+        return Err(ApiError::BadRequest(
+            "as_before does not apply to a multi-identity service".into(),
+        ));
+    }
 
     // What the person decides now, identity by identity.
     let mut chosen: Vec<(Identity, BTreeMap<Attribute, Option<String>>)> = Vec::new();
@@ -460,7 +509,27 @@ pub async fn approve(
             .await
             .map_err(|e| internal!(e))?
             .ok_or(ApiError::NotFound)?;
-        let decided = decide(&pending.asked, &identity, &entry.attributes)?;
+        let decided = if as_before {
+            let grants = state
+                .store
+                .grants_for_client(account_id, &pending.client_id)
+                .await
+                .map_err(|e| internal!(e))?;
+            let recorded = grants.iter().find(|g| g.identity_id == identity.id);
+            if recorded.is_none()
+                || !standing(&pending.asked, &identity, recorded)
+                    .undecided
+                    .is_empty()
+            {
+                return Err(ApiError::Conflict(
+                    "the person must see what this application asks for".into(),
+                ));
+            }
+            // Nothing new is decided: what was recorded stands.
+            BTreeMap::new()
+        } else {
+            decide(&pending.asked, &identity, &entry.attributes)?
+        };
         chosen.push((identity, decided));
     }
 

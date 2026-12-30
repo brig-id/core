@@ -2981,6 +2981,155 @@ async fn a_site_signs_a_person_in_and_learns_an_identifier_only() {
     assert_eq!(at_forum["aud"], forum.client_id.as_str());
 }
 
+/// The person's answer in one gesture: continue as the last time.
+async fn answer_as_before(
+    app: &axum::Router,
+    id: &str,
+    cookie: &str,
+    identity: Uuid,
+    xff: &str,
+) -> (StatusCode, serde_json::Value) {
+    identity_request(
+        app,
+        "POST",
+        &format!("/auth/authorize/{id}/approve"),
+        Some(cookie),
+        xff,
+        Some(serde_json::json!({ "identity_id": identity, "as_before": true })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_known_identity_continues_in_one_gesture_and_gives_nothing_new() {
+    use brigid_identity::{Attribute, Need};
+    let state = make_state().await;
+    let app = build_router(Arc::clone(&state));
+    let shop = client_asking(
+        &state,
+        "Shop",
+        &[
+            (Attribute::Email, Need::Required),
+            (Attribute::GivenName, Need::Optional),
+            (Attribute::Locale, Need::Optional),
+        ],
+    )
+    .await;
+    let (cookie, _, ids) = signed_in_account(&app, "known@localhost", "10.75.1").await;
+    let xff = Addresses::new("10.76");
+    let (me, other) = (ids[0], ids[1]);
+    for id in [me, other] {
+        let (status, _) = set_attributes(
+            &app,
+            &cookie,
+            id,
+            serde_json::json!({ "email": "ada@example.org", "given_name": "Ada" }),
+            &xff.next(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let known = async |request: &str, cookie: Option<&str>| {
+        let uri = format!("/auth/authorize/{request}");
+        let (status, j) = identity_request(&app, "GET", &uri, cookie, &xff.next(), None).await;
+        assert_eq!(status, StatusCode::OK, "{j}");
+        j["known"].clone()
+    };
+    let begin = async |extra: &str| begin_authorization(&app, &shop, extra, &xff.next()).await;
+
+    // Never met: nothing to suggest, and nothing to continue as before.
+    let request = begin(ASK_ALL).await;
+    assert_eq!(known(&request, Some(&cookie)).await, serde_json::json!([]));
+    let (status, _) = answer_as_before(&app, &request, &cookie, me, &xff.next()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The refusal left the request: the person accepts the address, and
+    // refuses the first name.
+    let (status, j) = answer(&app, &request, &cookie, me, &["email"], &xff.next()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let first = claims_from(&app, &state, &shop, &j["redirect_to"], &xff.next()).await;
+
+    // The next time: known, settled, and one gesture gives the same thing.
+    let request = begin(ASK_ALL).await;
+    let j = known(&request, Some(&cookie)).await;
+    assert_eq!(j.as_array().unwrap().len(), 1);
+    assert_eq!(j[0]["identity_id"], serde_json::json!(me));
+    assert_eq!(j[0]["settled"], true);
+    assert!(j[0]["last_used_at"].as_i64().unwrap() > 0);
+    // Not to someone who is not signed in.
+    assert_eq!(known(&request, None).await, serde_json::json!([]));
+    // An identity the application never met is not one of them.
+    let (status, _) = answer_as_before(&app, &request, &cookie, other, &xff.next()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // It decides nothing: it cannot be given with a decision.
+    let (status, _) = identity_request(
+        &app,
+        "POST",
+        &format!("/auth/authorize/{request}/approve"),
+        Some(&cookie),
+        &xff.next(),
+        Some(serde_json::json!({
+            "identity_id": me, "as_before": true, "attributes": ["given_name"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, j) = answer_as_before(&app, &request, &cookie, me, &xff.next()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let again = claims_from(&app, &state, &shop, &j["redirect_to"], &xff.next()).await;
+    assert_eq!(again["sub"], first["sub"]);
+    assert_eq!(attribute_claims(&again), ["email", "email_verified"]);
+
+    // A value changed since: not settled, and it is not sent unseen, even if
+    // the page was read before the change.
+    let request = begin(ASK_ALL).await;
+    assert_eq!(known(&request, Some(&cookie)).await[0]["settled"], true);
+    let (status, _) = set_attributes(
+        &app,
+        &cookie,
+        me,
+        serde_json::json!({ "email": "ada@new.example" }),
+        &xff.next(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = answer_as_before(&app, &request, &cookie, me, &xff.next()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(known(&request, Some(&cookie)).await[0]["settled"], false);
+    let (status, j) = answer(&app, &request, &cookie, me, &["email"], &xff.next()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+
+    // Two identities known: the latest first. (Dates are in seconds.)
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let request = begin(ASK_ALL).await;
+    let (status, j) = answer(&app, &request, &cookie, other, &["email"], &xff.next()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let request = begin(ASK_ALL).await;
+    let j = known(&request, Some(&cookie)).await;
+    assert_eq!(j[0]["identity_id"], serde_json::json!(other));
+    assert_eq!(j[1]["identity_id"], serde_json::json!(me));
+
+    // Everything withdrawn from one: it is no longer suggested.
+    let (status, _) = identity_request(
+        &app,
+        "DELETE",
+        &format!("/account/identities/{other}/applications/{shop}"),
+        Some(&cookie),
+        &xff.next(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let j = known(&request, Some(&cookie)).await;
+    assert_eq!(j.as_array().unwrap().len(), 1);
+    assert_eq!(j[0]["identity_id"], serde_json::json!(me));
+
+    // Another account's identity stays out of reach.
+    let (stranger, _, _) = signed_in_account(&app, "stranger-known@localhost", "10.75.2").await;
+    let (status, _) = answer_as_before(&app, &request, &stranger, me, &xff.next()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn an_authorization_request_is_checked_before_anyone_is_asked() {
     let state = make_state().await;
